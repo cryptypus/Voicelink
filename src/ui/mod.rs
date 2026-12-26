@@ -1,6 +1,6 @@
 pub mod icons;
+pub mod p2p_page;
 pub mod pages;
-mod session_tools;
 pub mod theme;
 pub mod widgets;
 
@@ -14,8 +14,10 @@ use crate::config::{
 use crate::discovery::LanDiscovery;
 use crate::dsp::{ChannelMeterSnapshot, SharedDspState, SCOPE_LEN};
 use crate::network::{BannerLevel, ConnectionState, SessionManager};
+use crate::p2p_call::{GlobalHotkeyEngine, P2pCallManager, P2pCallState};
 use crate::tailscale::TailscaleManager;
 use crate::ui::icons::{icon_widget, paint_icon, FluentIcon};
+use crate::ui::p2p_page::P2pUiState;
 use crate::ui::theme::{
     apply_studio_theme, icon_button, install_studio_fonts, segmented_control, studio_banner,
     StudioPalette,
@@ -69,9 +71,9 @@ pub struct VoiceLinkApp {
 
     pub dsp_state: Arc<SharedDspState>,
     pub session: SessionManager,
-    call_panel_open: bool,
-    talk_button_held: bool,
-    tools: session_tools::SessionTools,
+    pub p2p_call: P2pCallManager,
+    pub p2p_ui: P2pUiState,
+    pub p2p_hotkeys: GlobalHotkeyEngine,
     pub upnp: UpnpManager,
     pub discovery: LanDiscovery,
     pub tailscale: TailscaleManager,
@@ -111,6 +113,10 @@ impl VoiceLinkApp {
         dsp_state.sync_from_config(&config);
 
         let session = SessionManager::new(Arc::clone(&dsp_state));
+        let p2p_call = P2pCallManager::new();
+        p2p_call.live.sync_from_config(&config.p2p_call);
+        let p2p_ui = P2pUiState::new(config.p2p_call.port);
+        let p2p_hotkeys = GlobalHotkeyEngine::default();
 
         let mut password = Zeroizing::new(String::new());
         if config.remember_password {
@@ -156,9 +162,9 @@ impl VoiceLinkApp {
             page: NavPage::Mixer,
             dsp_state,
             session,
-            tools: Default::default(),
-            call_panel_open: false,
-            talk_button_held: false,
+            p2p_call,
+            p2p_ui,
+            p2p_hotkeys,
             upnp: UpnpManager::new(),
             discovery: LanDiscovery::new(),
             tailscale: TailscaleManager::new(),
@@ -188,16 +194,8 @@ impl VoiceLinkApp {
     }
 
     pub fn refresh_audio_devices(&mut self) {
-        let inputs = list_input_devices();
-        let outputs = list_output_devices();
-        if inputs != self.input_devices || outputs != self.output_devices {
-            self.session
-                .telemetry
-                .device_events
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        self.input_devices = inputs;
-        self.output_devices = outputs;
+        self.input_devices = list_input_devices();
+        self.output_devices = list_output_devices();
     }
 
     pub fn save_config_quiet(&self) {
@@ -259,7 +257,6 @@ impl VoiceLinkApp {
     }
 
     pub fn start_session(&mut self) {
-        self.prepare_call();
         self.save_config_quiet();
         if self.config.remember_password {
             self.sync_password_to_keyring();
@@ -278,10 +275,6 @@ impl VoiceLinkApp {
     }
 
     pub fn stop_session(&mut self) {
-        self.tools.clear_call();
-        self.dsp_state
-            .ptt_enabled
-            .store(self.config.ptt_enabled, Ordering::Relaxed);
         self.session.stop();
         self.upnp.unmap_sync();
         if self.config.mode == AppMode::Client {
@@ -340,15 +333,13 @@ impl VoiceLinkApp {
     }
 
     fn poll_ptt(&self, _ctx: &egui::Context) {
-        if !self.config.ptt_enabled || self.tools.call_active {
+        if !self.config.ptt_enabled {
             return;
         }
         #[cfg(not(windows))]
         {
             let pressed = _ctx.input(|i| i.focused && i.key_down(egui::Key::F9));
-            self.dsp_state
-                .ptt_pressed
-                .store(pressed || self.talk_button_held, Ordering::Relaxed);
+            self.dsp_state.ptt_pressed.store(pressed, Ordering::Relaxed);
         }
         #[cfg(windows)]
         {
@@ -358,9 +349,7 @@ impl VoiceLinkApp {
                     & 0x8000
                     != 0
             };
-            self.dsp_state
-                .ptt_pressed
-                .store(pressed || self.talk_button_held, Ordering::Relaxed);
+            self.dsp_state.ptt_pressed.store(pressed, Ordering::Relaxed);
         }
     }
 
@@ -480,19 +469,24 @@ impl VoiceLinkApp {
                     ui.add_space(6.0);
 
                     let mut ui_mode = self.config.ui_mode;
+                    let p2p_tab_label = if self.p2p_call.is_active() {
+                        "P2P Call • Live"
+                    } else {
+                        "P2P Call"
+                    };
                     if segmented_control(
                         ui,
                         p,
-                        &[(UiMode::Simple, "Simple"), (UiMode::Studio, "Studio")],
+                        &[
+                            (UiMode::Simple, "Simple"),
+                            (UiMode::Studio, "Studio"),
+                            (UiMode::P2pCall, p2p_tab_label),
+                        ],
                         &mut ui_mode,
                         true,
                     ) {
                         self.config.ui_mode = ui_mode;
                         self.save_config_quiet();
-                    }
-
-                    if ui.selectable_label(self.call_panel_open, "Call").clicked() {
-                        self.call_panel_open = !self.call_panel_open;
                     }
 
                     if self.config.ui_mode == UiMode::Studio {
@@ -558,57 +552,73 @@ impl VoiceLinkApp {
                             self.cycle_theme();
                         }
 
-                        // Master Mute Button
-                        let muted = self.dsp_state.muted.load(Ordering::Relaxed);
-                        let mute_fill = if muted { p.rose_soft } else { p.surface_bg };
-                        let mute_stroke = if muted { p.rose } else { p.border };
-                        let mute_fg = if muted { p.rose } else { p.text_primary };
-                        let mute_resp = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(if muted { "MUTED" } else { "Mute" })
-                                        .size(11.8)
-                                        .strong()
-                                        .color(mute_fg),
+                        if self.config.ui_mode == UiMode::P2pCall {
+                            // Live P2P Call Status Pill
+                            let (scol, stxt, pulsing) = match self.p2p_call.state() {
+                                P2pCallState::Idle => (p.text_muted, "P2P Idle", false),
+                                P2pCallState::Starting => (p.amber, "Starting", false),
+                                P2pCallState::WaitingForPeer { .. } => {
+                                    (p.accent, "Waiting for Peer", true)
+                                }
+                                P2pCallState::Connecting { .. } => (p.amber, "Connecting", true),
+                                P2pCallState::InCall { .. } => (p.emerald, "In Call • E2EE", true),
+                            };
+                            status_pill(ui, p, scol, stxt, pulsing);
+                        } else {
+                            // Master Mute Button
+                            let muted = self.dsp_state.muted.load(Ordering::Relaxed);
+                            let mute_fill = if muted { p.rose_soft } else { p.surface_bg };
+                            let mute_stroke = if muted { p.rose } else { p.border };
+                            let mute_fg = if muted { p.rose } else { p.text_primary };
+                            let mute_resp = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if muted { "MUTED" } else { "Mute" })
+                                            .size(11.8)
+                                            .strong()
+                                            .color(mute_fg),
+                                    )
+                                    .fill(mute_fill)
+                                    .stroke(Stroke::new(1.0_f32, mute_stroke))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(62.0, 28.0)),
                                 )
-                                .fill(mute_fill)
-                                .stroke(Stroke::new(1.0_f32, mute_stroke))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(62.0, 28.0)),
-                            )
-                            .on_hover_text("Master Mute");
-                        if mute_resp.clicked() {
-                            self.dsp_state.muted.store(!muted, Ordering::Relaxed);
-                        }
-
-                        // Monitor Headphones Toggle
-                        let mon = self.config.monitor_enabled;
-                        if icon_button(ui, p, FluentIcon::Headphones, "", mon)
-                            .on_hover_text(if mon {
-                                "Monitor Headphones: ON"
-                            } else {
-                                "Monitor Headphones: OFF"
-                            })
-                            .clicked()
-                        {
-                            self.config.monitor_enabled = !mon;
-                            self.dsp_state
-                                .monitor_enabled
-                                .store(self.config.monitor_enabled, Ordering::Relaxed);
-                            self.save_config_quiet();
-                        }
-
-                        // Live Status Pill
-                        let (scol, stxt, pulsing) = match &state {
-                            ConnectionState::Disconnected => (p.text_muted, "Idle", false),
-                            ConnectionState::Starting => (p.amber, "Starting", false),
-                            ConnectionState::Listening { .. } => (p.accent, "Listening", false),
-                            ConnectionState::Handshaking { .. } => (p.amber, "Handshaking", false),
-                            ConnectionState::EncryptedLive { .. } => {
-                                (p.emerald, "Encrypted & Live", true)
+                                .on_hover_text("Master Mute");
+                            if mute_resp.clicked() {
+                                self.dsp_state.muted.store(!muted, Ordering::Relaxed);
                             }
-                        };
-                        status_pill(ui, p, scol, stxt, pulsing);
+
+                            // Monitor Headphones Toggle
+                            let mon = self.config.monitor_enabled;
+                            if icon_button(ui, p, FluentIcon::Headphones, "", mon)
+                                .on_hover_text(if mon {
+                                    "Monitor Headphones: ON"
+                                } else {
+                                    "Monitor Headphones: OFF"
+                                })
+                                .clicked()
+                            {
+                                self.config.monitor_enabled = !mon;
+                                self.dsp_state
+                                    .monitor_enabled
+                                    .store(self.config.monitor_enabled, Ordering::Relaxed);
+                                self.save_config_quiet();
+                            }
+
+                            // Live Status Pill
+                            let (scol, stxt, pulsing) = match &state {
+                                ConnectionState::Disconnected => (p.text_muted, "Idle", false),
+                                ConnectionState::Starting => (p.amber, "Starting", false),
+                                ConnectionState::Listening { .. } => (p.accent, "Listening", false),
+                                ConnectionState::Handshaking { .. } => {
+                                    (p.amber, "Handshaking", false)
+                                }
+                                ConnectionState::EncryptedLive { .. } => {
+                                    (p.emerald, "Encrypted & Live", true)
+                                }
+                            };
+                            status_pill(ui, p, scol, stxt, pulsing);
+                        }
                     });
                 });
             });
@@ -874,6 +884,8 @@ impl VoiceLinkApp {
 impl eframe::App for VoiceLinkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.quit_requested.load(Ordering::Relaxed) {
+            self.p2p_call.mic_test.stop();
+            self.p2p_call.leave_call();
             self.stop_session();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -883,9 +895,11 @@ impl eframe::App for VoiceLinkApp {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
 
-        self.tick_session_tools();
-        self.talk_button_held = false;
         self.update_meters(dt);
+        if self.config.ui_mode != UiMode::P2pCall && self.p2p_call.mic_test.is_running() {
+            self.p2p_call.mic_test.stop();
+        }
+        p2p_page::tick_p2p_ui(self, ctx, dt);
 
         if let Some((lvl, msg)) = self.ping_result.lock().ok().and_then(|mut s| s.take()) {
             self.session.set_banner(lvl, msg);
@@ -894,6 +908,9 @@ impl eframe::App for VoiceLinkApp {
         if self.session.is_running()
             || self.config.ptt_enabled
             || self.ping_in_progress.load(Ordering::Relaxed)
+            || self.p2p_call.is_active()
+            || self.p2p_call.mic_test.is_running()
+            || self.p2p_ui.recording_hotkey.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(24));
         } else {
@@ -903,61 +920,71 @@ impl eframe::App for VoiceLinkApp {
         let palette = apply_studio_theme(ctx, self.config.theme);
 
         self.render_top_bar(ctx, &palette);
-        if self.call_panel_open {
-            egui::TopBottomPanel::top("call_controls")
-                .show(ctx, |ui| self.render_call_controls(ui));
+        if self.config.ui_mode != UiMode::P2pCall {
+            self.render_footer(ctx, &palette);
         }
-        self.render_footer(ctx, &palette);
         if self.config.ui_mode == UiMode::Studio {
             self.render_nav_rail(ctx, &palette);
         }
+
+        let central_margin = if self.config.ui_mode == UiMode::P2pCall {
+            Margin::symmetric(20, 14)
+        } else {
+            Margin::symmetric(24, 20)
+        };
 
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(palette.canvas_bg)
-                    .inner_margin(Margin::symmetric(24, 20)),
+                    .inner_margin(central_margin),
             )
             .show(ctx, |ui| {
-                if let Some(banner) = self.session.banner() {
-                    if studio_banner(ui, &palette, &banner.level, &banner.message) {
-                        self.session.clear_banner();
+                if self.config.ui_mode == UiMode::P2pCall {
+                    p2p_page::render_p2p_page(self, ui, &palette);
+                } else {
+                    if let Some(banner) = self.session.banner() {
+                        if studio_banner(ui, &palette, &banner.level, &banner.message) {
+                            self.session.clear_banner();
+                        }
+                        ui.add_space(12.0);
                     }
-                    ui.add_space(12.0);
-                }
 
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        self.render_session_tools(ui);
-                        if self.config.ui_mode == UiMode::Simple {
-                            pages::render_simple_dashboard(self, ui, &palette);
-                        } else {
-                            match self.page {
-                                NavPage::Mixer => pages::render_mixer_page(self, ui, &palette),
-                                NavPage::VoiceFx => pages::render_voice_fx_page(self, ui, &palette),
-                                NavPage::AudioDevices => {
-                                    pages::render_audio_devices_page(self, ui, &palette)
-                                }
-                                NavPage::Connection => {
-                                    pages::render_connection_page(self, ui, &palette)
-                                }
-                                NavPage::Security => {
-                                    pages::render_security_page(self, ui, &palette)
-                                }
-                                NavPage::Diagnostics => {
-                                    pages::render_diagnostics_page(self, ui, &palette)
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            if self.config.ui_mode == UiMode::Simple {
+                                pages::render_simple_dashboard(self, ui, &palette);
+                            } else {
+                                match self.page {
+                                    NavPage::Mixer => pages::render_mixer_page(self, ui, &palette),
+                                    NavPage::VoiceFx => {
+                                        pages::render_voice_fx_page(self, ui, &palette)
+                                    }
+                                    NavPage::AudioDevices => {
+                                        pages::render_audio_devices_page(self, ui, &palette)
+                                    }
+                                    NavPage::Connection => {
+                                        pages::render_connection_page(self, ui, &palette)
+                                    }
+                                    NavPage::Security => {
+                                        pages::render_security_page(self, ui, &palette)
+                                    }
+                                    NavPage::Diagnostics => {
+                                        pages::render_diagnostics_page(self, ui, &palette)
+                                    }
                                 }
                             }
-                        }
-                    });
+                        });
+                }
             });
         self.poll_ptt(ctx);
-        self.update_call_ptt(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.tray_stop.store(true, Ordering::Relaxed);
+        self.p2p_call.mic_test.stop();
+        self.p2p_call.leave_call();
         self.stop_session();
         self.save_config_quiet();
     }

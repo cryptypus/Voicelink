@@ -38,9 +38,15 @@ pub enum FluentIcon {
     Lock,
     ChevronRight,
     ChevronDown,
+    ChevronUp,
     Headphones,
+    HeadphonesOff,
     Trash,
     Mixer,
+    Phone,
+    PhoneOff,
+    MessageSquare,
+    Settings,
 }
 
 /// Allocate space and paint a centered Fluent vector icon of `size x size`.
@@ -442,6 +448,13 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: FluentIcon, color: Color3
             ));
         }
 
+        FluentIcon::ChevronUp => {
+            painter.add(egui::Shape::line(
+                vec![pt(-0.52, 0.22), pt(0.0, -0.32), pt(0.52, 0.22)],
+                stroke,
+            ));
+        }
+
         FluentIcon::Headphones => {
             let arc: Vec<Pos2> = (0..=14)
                 .map(|i| {
@@ -457,6 +470,86 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: FluentIcon, color: Color3
             let right_cup = Rect::from_min_max(pt(0.46, 0.04), pt(0.88, 0.78));
             painter.rect_stroke(left_cup, CornerRadius::same(2), stroke, StrokeKind::Middle);
             painter.rect_stroke(right_cup, CornerRadius::same(2), stroke, StrokeKind::Middle);
+        }
+
+        FluentIcon::HeadphonesOff => {
+            paint_icon(
+                painter,
+                rect,
+                FluentIcon::Headphones,
+                color.gamma_multiply(0.55),
+            );
+            painter.line_segment(
+                [pt(-0.85, -0.82), pt(0.85, 0.82)],
+                Stroke::new(sw * 1.25, color),
+            );
+        }
+
+        FluentIcon::Phone => {
+            let handset = vec![
+                pt(-0.74, -0.58),
+                pt(-0.34, -0.78),
+                pt(-0.14, -0.30),
+                pt(-0.36, -0.06),
+                pt(0.06, 0.36),
+                pt(0.30, 0.14),
+                pt(0.78, 0.34),
+                pt(0.58, 0.74),
+                pt(0.14, 0.72),
+                pt(-0.38, 0.38),
+                pt(-0.72, -0.14),
+            ];
+            painter.add(egui::Shape::closed_line(handset, stroke));
+        }
+
+        FluentIcon::PhoneOff => {
+            // Horizontal hang-up receiver silhouette
+            let arc: Vec<Pos2> = (0..=14)
+                .map(|i| {
+                    let a = PI + (i as f32 / 14.0) * PI;
+                    pos2(
+                        c.x + s * 0.40 * a.cos(),
+                        c.y + s * 0.16 + s * 0.24 * a.sin(),
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(arc, Stroke::new(sw * 1.2, color)));
+            painter.rect_filled(
+                Rect::from_min_max(pt(-0.92, 0.06), pt(-0.46, 0.42)),
+                CornerRadius::same(2),
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pt(0.46, 0.06), pt(0.92, 0.42)),
+                CornerRadius::same(2),
+                color,
+            );
+        }
+
+        FluentIcon::MessageSquare => {
+            let box_pts = vec![
+                pt(-0.82, -0.68),
+                pt(0.82, -0.68),
+                pt(0.82, 0.42),
+                pt(-0.22, 0.42),
+                pt(-0.68, 0.80),
+                pt(-0.56, 0.42),
+                pt(-0.82, 0.42),
+            ];
+            painter.add(egui::Shape::closed_line(box_pts, stroke));
+            painter.line_segment([pt(-0.44, -0.26), pt(0.44, -0.26)], stroke);
+            painter.line_segment([pt(-0.44, 0.08), pt(0.18, 0.08)], stroke);
+        }
+
+        FluentIcon::Settings => {
+            painter.circle_stroke(c, s * 0.19, stroke);
+            painter.circle_stroke(c, s * 0.34, Stroke::new(sw * 0.85, color));
+            for i in 0..8 {
+                let a = (i as f32 / 8.0) * PI * 2.0;
+                let p0 = pos2(c.x + s * 0.34 * a.cos(), c.y + s * 0.34 * a.sin());
+                let p1 = pos2(c.x + s * 0.44 * a.cos(), c.y + s * 0.44 * a.sin());
+                painter.line_segment([p0, p1], Stroke::new(sw * 1.15, color));
+            }
         }
 
         FluentIcon::Trash => {

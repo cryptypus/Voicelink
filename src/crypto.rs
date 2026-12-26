@@ -28,7 +28,7 @@ pub enum PacketType {
     Ping = 0x11,
     Pong = 0x12,
     Disconnect = 0x13,
-    ReturnAudio = 0x14,
+    P2pMeta = 0x15,
 }
 
 impl PacketType {
@@ -43,7 +43,7 @@ impl PacketType {
             0x11 => Some(Self::Ping),
             0x12 => Some(Self::Pong),
             0x13 => Some(Self::Disconnect),
-            0x14 => Some(Self::ReturnAudio),
+            0x15 => Some(Self::P2pMeta),
             _ => None,
         }
     }
@@ -147,6 +147,14 @@ impl SessionKey {
 
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// Create a zeroize-protected clone of this session key (for directional full-duplex ciphers).
+    pub fn clone_key(&self) -> Self {
+        Self {
+            bytes: Zeroizing::new(*self.bytes),
+            fingerprint: self.fingerprint.clone(),
+        }
     }
 
     fn cipher(&self) -> ChaCha20Poly1305 {
@@ -290,7 +298,7 @@ impl SessionCipher {
             PacketType::Ping => 0xB1,
             PacketType::Pong => 0xB2,
             PacketType::Disconnect => 0xB3,
-            PacketType::ReturnAudio => 0xB4,
+            PacketType::P2pMeta => 0xB5,
             _ => return Err(CryptoError::MalformedPacket),
         };
 
@@ -330,7 +338,7 @@ impl SessionCipher {
             PacketType::Ping => 0xB1,
             PacketType::Pong => 0xB2,
             PacketType::Disconnect => 0xB3,
-            PacketType::ReturnAudio => 0xB4,
+            PacketType::P2pMeta => 0xB5,
             _ => return Err(CryptoError::MalformedPacket),
         };
         let seq = u64::from_le_bytes(
@@ -805,6 +813,25 @@ impl AuthRateLimiter {
 
     pub fn record_success(&mut self, ip: IpAddr) {
         self.entries.remove(&ip);
+    }
+}
+
+/// Compute a short deterministic 8-hex-character room tag from a passphrase for invite links.
+pub fn compute_room_hash(passphrase: &str) -> String {
+    const TAG_KEY: &[u8; 32] = b"VOICELINK-P2P-ROOM-HASH-KEY-V001";
+    let cipher = ChaCha20Poly1305::new(TAG_KEY.into());
+    let nonce = Nonce::from_slice(&[0xE0; 12]);
+    match cipher.encrypt(
+        nonce,
+        Payload {
+            msg: b"",
+            aad: passphrase.trim().as_bytes(),
+        },
+    ) {
+        Ok(tag) if tag.len() >= 4 => {
+            format!("{:02X}{:02X}{:02X}{:02X}", tag[0], tag[1], tag[2], tag[3])
+        }
+        _ => "00000000".to_string(),
     }
 }
 

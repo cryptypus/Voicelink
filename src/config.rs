@@ -17,6 +17,7 @@ pub enum UiMode {
     #[default]
     Simple,
     Studio,
+    P2pCall,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,13 +159,99 @@ pub enum IpPreference {
     Ipv4Only,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum P2pCallRole {
+    #[default]
+    Host,
+    Join,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    /// Platform key code (Windows VK code: e.g. 0x56 = 'V', 0x05 = Mouse4, 0x06 = Mouse5).
+    pub vk: u16,
+    /// Human-readable display label (e.g. "V", "Left Alt", "Mouse4").
+    pub label: String,
+}
+
+impl HotkeyBinding {
+    pub fn new(vk: u16, label: impl Into<String>) -> Self {
+        Self {
+            vk,
+            label: label.into(),
+        }
+    }
+
+    pub fn default_ptt() -> Self {
+        Self::new(0x56, "V")
+    }
+
+    pub fn default_mute() -> Self {
+        Self::new(0x79, "F10")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct P2pCallConfig {
+    pub display_name: String,
+    pub role: P2pCallRole,
+    pub target_address: String,
+    pub port: u16,
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub use_ptt: bool,
+    pub ptt_hotkey: HotkeyBinding,
+    pub mute_hotkey: Option<HotkeyBinding>,
+    pub ptt_release_ms: u32,
+    pub vad_auto: bool,
+    pub vad_threshold_db: f32,
+    pub mic_volume: f32,
+    pub peer_volume: f32,
+    pub hpf_enabled: bool,
+    pub gate_enabled: bool,
+    pub comp_limiter_enabled: bool,
+    pub chimes_enabled: bool,
+    pub use_opus: bool,
+}
+
+impl Default for P2pCallConfig {
+    fn default() -> Self {
+        let default_name = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .ok()
+            .map(|s| s.trim().chars().take(24).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "You".to_string());
+
+        Self {
+            display_name: default_name,
+            role: P2pCallRole::Host,
+            target_address: String::new(),
+            port: 48001,
+            input_device: None,
+            output_device: None,
+            use_ptt: false,
+            ptt_hotkey: HotkeyBinding::default_ptt(),
+            mute_hotkey: Some(HotkeyBinding::default_mute()),
+            ptt_release_ms: 120,
+            vad_auto: true,
+            vad_threshold_db: -42.0,
+            mic_volume: 1.0,
+            peer_volume: 1.0,
+            hpf_enabled: true,
+            gate_enabled: false,
+            comp_limiter_enabled: true,
+            chimes_enabled: true,
+            use_opus: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    pub profiles: std::collections::BTreeMap<String, AppConfig>,
-    pub peer_call: bool,
-    pub call_push_to_talk: bool,
-    pub adaptive_jitter: bool,
     // General & Theme
     pub mode: AppMode,
     pub ui_mode: UiMode,
@@ -222,15 +309,14 @@ pub struct AppConfig {
 
     // Active preset label
     pub preset: VoicePreset,
+
+    // Dedicated P2P Call preferences (persisted independently)
+    pub p2p_call: P2pCallConfig,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            profiles: Default::default(),
-            peer_call: false,
-            call_push_to_talk: false,
-            adaptive_jitter: true,
             mode: AppMode::Host,
             ui_mode: UiMode::Simple,
             theme: ThemeMode::OledBlack,
@@ -278,6 +364,8 @@ impl Default for AppConfig {
             ptt_key: PttKey::RightAlt,
 
             preset: VoicePreset::Default,
+
+            p2p_call: P2pCallConfig::default(),
         }
     }
 }

@@ -1,13 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
-mod call_audio;
 mod config;
 mod crypto;
 mod discovery;
 mod dsp;
 mod network;
-mod stream_quality;
+mod p2p_call;
 mod tailscale;
 mod ui;
 mod upnp;

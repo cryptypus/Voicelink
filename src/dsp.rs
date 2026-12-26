@@ -304,14 +304,6 @@ impl SharedDspState {
         self.push_scope_sample(peak.max(rms * 1.4));
     }
 
-    pub fn input_active(&self) -> bool {
-        f32::from_bits(self.in_peak.load(Ordering::Relaxed)) > 0.001
-    }
-
-    pub fn output_active(&self) -> bool {
-        f32::from_bits(self.out_peak.load(Ordering::Relaxed)) > 0.001
-    }
-
     pub fn read_channel_meters(&self) -> ChannelMeterSnapshot {
         ChannelMeterSnapshot {
             in_rms: f32::from_bits(self.in_rms.load(Ordering::Relaxed)),

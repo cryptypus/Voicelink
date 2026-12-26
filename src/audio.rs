@@ -1,5 +1,4 @@
 use crate::dsp::{PacketLossConcealer, SharedDspState, VoiceDspProcessor};
-use crate::stream_quality::Preview;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig, SupportedStreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
@@ -96,7 +95,7 @@ pub fn find_preferred_virtual_output() -> Option<String> {
     outputs.into_iter().find(|d| d.is_default).map(|d| d.name)
 }
 
-fn resolve_input_device(preferred: Option<&str>) -> Result<Device, AudioError> {
+pub fn resolve_input_device(preferred: Option<&str>) -> Result<Device, AudioError> {
     let host = cpal::default_host();
     if let Some(name) = preferred {
         if let Ok(devices) = host.input_devices() {
@@ -111,7 +110,29 @@ fn resolve_input_device(preferred: Option<&str>) -> Result<Device, AudioError> {
         .ok_or_else(|| AudioError::NoDevice("No microphone input device found.".to_string()))
 }
 
-pub fn resolve_output_device(preferred: Option<&str>, call: bool) -> Result<Device, AudioError> {
+/// Resolve an explicit input device by exact name (returns `NoDevice` if unplugged/missing),
+/// or system default when `preferred` is `None`.
+pub fn resolve_exact_input_device(preferred: Option<&str>) -> Result<Device, AudioError> {
+    let host = cpal::default_host();
+    if let Some(name) = preferred {
+        if let Ok(devices) = host.input_devices() {
+            for dev in devices {
+                if dev.name().ok().as_deref() == Some(name) {
+                    return Ok(dev);
+                }
+            }
+        }
+        return Err(AudioError::NoDevice(format!(
+            "Microphone '{name}' is unavailable or unplugged."
+        )));
+    }
+    host.default_input_device()
+        .ok_or_else(|| AudioError::NoDevice("No microphone input device found.".to_string()))
+}
+
+/// Resolve a physical output device (headphones/speakers) for P2P Calls — never auto-routes
+/// into virtual loopback cables unless explicitly chosen by the user.
+pub fn resolve_physical_output_device(preferred: Option<&str>) -> Result<Device, AudioError> {
     let host = cpal::default_host();
     if let Some(name) = preferred {
         if let Ok(devices) = host.output_devices() {
@@ -121,16 +142,43 @@ pub fn resolve_output_device(preferred: Option<&str>, call: bool) -> Result<Devi
                 }
             }
         }
+        return Err(AudioError::NoDevice(format!(
+            "Output device '{name}' is unavailable or unplugged."
+        )));
     }
-    if call {
-        if let Some(name) = preferred {
-            return Err(AudioError::NoDevice(format!(
-                "Call output '{name}' is unavailable"
-            )));
+    if let Some(def) = host.default_output_device() {
+        let is_virt = def
+            .name()
+            .map(|n| is_virtual_cable_name(&n))
+            .unwrap_or(false);
+        if !is_virt {
+            return Ok(def);
         }
-        return host.default_output_device().ok_or_else(|| {
-            AudioError::NoDevice("No default speaker or headphones available".into())
-        });
+    }
+    if let Ok(devices) = host.output_devices() {
+        for dev in devices {
+            if let Ok(name) = dev.name() {
+                if !is_virtual_cable_name(&name) {
+                    return Ok(dev);
+                }
+            }
+        }
+    }
+    host.default_output_device().ok_or_else(|| {
+        AudioError::NoDevice("No speaker or headphones output device found.".to_string())
+    })
+}
+
+pub fn resolve_output_device(preferred: Option<&str>) -> Result<Device, AudioError> {
+    let host = cpal::default_host();
+    if let Some(name) = preferred {
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                if dev.name().ok().as_deref() == Some(name) {
+                    return Ok(dev);
+                }
+            }
+        }
     }
     // Prefer virtual cable automatically if no device explicitly selected
     if let Some(virt) = find_preferred_virtual_output() {
@@ -147,7 +195,7 @@ pub fn resolve_output_device(preferred: Option<&str>, call: bool) -> Result<Devi
 }
 
 /// Select the lowest-latency stream configuration matching `target_rate` if supported.
-fn pick_stream_config(
+pub(crate) fn pick_stream_config(
     device: &Device,
     is_input: bool,
     target_rate: u32,
@@ -237,7 +285,7 @@ fn pick_stream_config(
 }
 
 /// Zero-allocation linear resampler for mismatched hardware sample rates (e.g. 44.1 kHz <-> 48 kHz).
-struct LinearResampler {
+pub(crate) struct LinearResampler {
     ratio: f64, // input_rate / output_rate
     phase: f64,
     prev: [f32; 2],
@@ -245,7 +293,7 @@ struct LinearResampler {
 }
 
 impl LinearResampler {
-    fn new(in_rate: u32, out_rate: u32, channels: usize) -> Self {
+    pub(crate) fn new(in_rate: u32, out_rate: u32, channels: usize) -> Self {
         Self {
             ratio: (in_rate.max(8000) as f64) / (out_rate.max(8000) as f64),
             phase: 0.0,
@@ -257,7 +305,7 @@ impl LinearResampler {
     /// Resample interleaved input frames into fixed stack output slice.
     /// Returns number of output samples written. Zero heap allocations.
     #[inline]
-    fn process(&mut self, input: &[f32], output: &mut [f32]) -> usize {
+    pub(crate) fn process(&mut self, input: &[f32], output: &mut [f32]) -> usize {
         let ch = self.channels;
         let in_frames = input.len() / ch;
         let max_out_frames = output.len() / ch;
@@ -501,7 +549,6 @@ pub fn start_client_playback(
     stream_channels: usize,
     frame_samples: usize,
     target_jitter_packets: usize,
-    preview: Arc<std::sync::Mutex<Preview>>,
     meter_state: Arc<SharedDspState>,
 ) -> Result<(AudioPlaybackHandle, HeapProd<f32>), AudioError> {
     let device_name = device
@@ -651,9 +698,6 @@ pub fn start_client_playback(
             }
         }
 
-        if let Ok(mut clip) = preview.try_lock() {
-            clip.capture(out_buf, hw_ch, hw_rate);
-        }
         if had_underrun {
             jitter_stats.underrun_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -740,23 +784,10 @@ pub fn play_output_test_ping(
     preferred_device: Option<&str>,
     meter_state: Arc<SharedDspState>,
 ) -> Result<(String, bool), AudioError> {
-    play_monitor_audio(preferred_device, meter_state, None)
-}
-
-pub fn play_monitor_audio(
-    preferred_device: Option<&str>,
-    meter_state: Arc<SharedDspState>,
-    preview: Option<Preview>,
-) -> Result<(String, bool), AudioError> {
-    let device = resolve_output_device(preferred_device, false)?;
+    let device = resolve_output_device(preferred_device)?;
     let device_name = device
         .name()
         .unwrap_or_else(|_| "Default Output".to_string());
-    if preview.is_some() && Some(device_name.as_str()) != preferred_device {
-        return Err(AudioError::NoDevice(
-            "Selected monitor output unavailable".into(),
-        ));
-    }
     let is_virtual = is_virtual_cable_name(&device_name);
 
     let default_cfg = device
@@ -768,11 +799,7 @@ pub fn play_monitor_audio(
     let channels = default_cfg.channels() as usize;
     let config: StreamConfig = default_cfg.into();
 
-    let total_frames = if preview.is_some() {
-        sample_rate as usize * 5
-    } else {
-        ((sample_rate as f32) * 0.56) as usize
-    };
+    let total_frames = ((sample_rate as f32) * 0.56) as usize;
     let split_frame = ((sample_rate as f32) * 0.16) as usize;
     let done = Arc::new(AtomicBool::new(false));
     let done_cb = Arc::clone(&done);
@@ -787,14 +814,7 @@ pub fn play_monitor_audio(
         let mut peak = 0.0f32;
 
         for f in 0..frames {
-            let s = if let Some(clip) = &preview {
-                let index = (frame_idx as u64 * clip.rate as u64 / sample_rate as u64) as usize;
-                frame_idx += 1;
-                if index >= clip.samples.len() {
-                    done_cb.store(true, Ordering::Relaxed);
-                }
-                clip.samples.get(index).copied().unwrap_or_default()
-            } else if frame_idx < total_frames {
+            let s = if frame_idx < total_frames {
                 let t = frame_idx as f32 / sr;
                 // Pleasant two-tone studio chime: A5 (880 Hz) -> E6 (1318.5 Hz)
                 let val = if frame_idx < split_frame {
