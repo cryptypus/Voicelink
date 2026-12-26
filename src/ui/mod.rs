@@ -311,11 +311,11 @@ impl VoiceLinkApp {
     }
 
     fn poll_global_ptt(&self) {
-        if !self.config.ptt_enabled {
-            return;
-        }
         #[cfg(windows)]
         {
+            if !self.config.ptt_enabled {
+                return;
+            }
             let vk = self.config.ptt_key.win_vk();
             let pressed = unsafe {
                 (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16)

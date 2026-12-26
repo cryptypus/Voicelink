@@ -2,8 +2,8 @@ use crate::config::ThemeMode;
 use crate::network::BannerLevel;
 use crate::ui::icons::{icon_widget, paint_icon, FluentIcon};
 use egui::{
-    pos2, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Layout,
-    Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, Visuals,
+    pos2, Align, Color32, CornerRadius, FontDefinitions, Frame, Layout, Margin, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2, Visuals,
 };
 
 /// Pure-Black OLED & Windows 11 Studio Sound App design tokens.
@@ -102,10 +102,12 @@ impl StudioPalette {
 
 /// Install crisp native Windows 11 Segoe UI + Consolas fonts when present.
 pub fn install_studio_fonts(ctx: &egui::Context) {
+    #[allow(unused_mut)]
     let mut fonts = FontDefinitions::default();
 
     #[cfg(windows)]
     {
+        use egui::{FontData, FontFamily};
         if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
             fonts.font_data.insert(
                 "segoe_ui".to_owned(),
