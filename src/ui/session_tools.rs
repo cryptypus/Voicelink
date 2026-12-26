@@ -1,5 +1,4 @@
 use super::*;
-use std::net::SocketAddr;
 
 #[derive(Default)]
 pub(super) struct SessionTools {
@@ -8,23 +7,26 @@ pub(super) struct SessionTools {
     previous: [u64; 4],
     history: VecDeque<(Instant, [u64; 4])>,
     last_sample: Option<Instant>,
-    call: Option<AppConfig>,
-    peer: Option<String>,
+    pub(super) call_active: bool,
     audition: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 
 impl SessionTools {
     pub(super) fn clear_call(&mut self) {
-        self.call = None;
-        self.peer = None;
+        self.call_active = false;
     }
 }
 
 impl VoiceLinkApp {
     pub(super) fn prepare_call(&mut self) {
-        self.return_audio.stop();
-        self.tools.peer = None;
-        self.tools.call = self.config.peer_call.then(|| self.config.clone());
+        let ptt = if self.config.peer_call {
+            self.config.call_push_to_talk
+        } else {
+            self.config.ptt_enabled
+        };
+        self.dsp_state.ptt_pressed.store(false, Ordering::Relaxed);
+        self.dsp_state.ptt_enabled.store(ptt, Ordering::Relaxed);
+        self.tools.call_active = self.config.peer_call;
     }
 
     pub(super) fn tick_session_tools(&mut self) {
@@ -59,97 +61,105 @@ impl VoiceLinkApp {
                 self.session.set_banner(BannerLevel::Error, message);
             }
         }
+    }
 
-        let Some(cfg) = self.tools.call.as_ref() else {
-            return;
-        };
-        let open = cfg.open_return_mic;
-        let receiver = cfg.mode == AppMode::Client;
-        let ConnectionState::EncryptedLive {
-            peer, fingerprint, ..
-        } = self.session.state()
-        else {
-            if self.tools.peer.take().is_some() {
-                self.return_audio.stop();
-            }
-            return;
-        };
-        let identity = format!("{peer}/{fingerprint}");
-        if self.tools.peer.as_ref() != Some(&identity) {
-            let Ok(address) = peer.parse::<SocketAddr>() else {
-                return;
-            };
-            let mut leg = cfg.clone();
-            let base = if receiver { cfg.port } else { address.port() };
-            let Some(port) = base.checked_add(1) else {
-                self.session.set_banner(
-                    BannerLevel::Error,
-                    "Peer calls require a base port below 65535.",
-                );
-                self.tools.call = None;
-                return;
-            };
-            leg.port = port;
-            leg.return_peer = Some(address.ip());
-            leg.mode = if receiver {
-                AppMode::Host
-            } else {
-                AppMode::Client
-            };
-            leg.target_host = address.ip().to_string();
-            self.return_audio.dsp_state.sync_from_config(&leg);
-            self.return_audio
-                .dsp_state
+    pub(super) fn update_call_ptt(&self, ctx: &egui::Context) {
+        if self.tools.call_active {
+            let held =
+                ctx.input(|i| i.focused && (self.talk_button_held || i.key_down(egui::Key::F8)));
+            self.dsp_state.ptt_pressed.store(held, Ordering::Relaxed);
+            self.dsp_state
                 .ptt_enabled
-                .store(receiver && !open, Ordering::Relaxed);
-            self.return_audio
-                .dsp_state
-                .ptt_pressed
-                .store(false, Ordering::Relaxed);
-            self.return_audio.dsp_state.muted.store(
-                self.dsp_state.muted.load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
-            self.return_audio.start(leg, self.call_password.to_string());
-            self.tools.peer = Some(identity);
+                .store(self.config.call_push_to_talk, Ordering::Relaxed);
         }
-        self.return_audio.dsp_state.muted.store(
-            self.dsp_state.muted.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
+    }
+
+    pub(super) fn render_call_controls(&mut self, ui: &mut egui::Ui) {
+        let running = self.session.is_running();
+        let receiver = self.config.mode == AppMode::Client;
+        let active_call = running && self.tools.call_active;
+        ui.horizontal_wrapped(|ui| {
+            if active_call {
+                if ui.button("End call").clicked() {
+                    self.stop_session();
+                }
+            } else {
+                let action = if receiver {
+                    if self.config.call_push_to_talk {
+                        "Listen for call (PTT)"
+                    } else {
+                        "Listen for call (open mic)"
+                    }
+                } else {
+                    "Start call"
+                };
+                if ui
+                    .add_enabled(!running, egui::Button::new(action))
+                    .clicked()
+                {
+                    self.config.peer_call = true;
+                    self.start_session();
+                }
+            }
+
+            ui.separator();
+            let mic_muted = self.dsp_state.input_muted.load(Ordering::Relaxed);
+            if ui
+                .button(if mic_muted { "Unmute mic" } else { "Mute mic" })
+                .clicked()
+            {
+                self.dsp_state
+                    .input_muted
+                    .store(!mic_muted, Ordering::Relaxed);
+            }
+            let speaker_off = self.dsp_state.output_muted.load(Ordering::Relaxed);
+            if ui
+                .button(if speaker_off {
+                    "Turn speaker on"
+                } else {
+                    "Turn speaker off"
+                })
+                .clicked()
+            {
+                self.dsp_state
+                    .output_muted
+                    .store(!speaker_off, Ordering::Relaxed);
+            }
+            if ui
+                .checkbox(&mut self.config.call_push_to_talk, "Push to talk")
+                .changed()
+            {
+                if active_call {
+                    self.dsp_state.ptt_pressed.store(false, Ordering::Relaxed);
+                    self.dsp_state
+                        .ptt_enabled
+                        .store(self.config.call_push_to_talk, Ordering::Relaxed);
+                }
+                self.save_config_quiet();
+            }
+            if self.config.call_push_to_talk {
+                self.talk_button_held = ui
+                    .add_enabled(active_call && !mic_muted, egui::Button::new("Hold to talk"))
+                    .is_pointer_button_down_on();
+            }
+        });
     }
 
     pub(super) fn render_session_tools(&mut self, ui: &mut egui::Ui) {
         let live = matches!(self.session.state(), ConnectionState::EncryptedLive { .. });
-        if self.tools.peer.is_some() {
-            let status = match self.return_audio.state() {
-                ConnectionState::Starting => "Starting",
-                ConnectionState::Listening { .. } => "Waiting for peer",
-                ConnectionState::Handshaking { .. } => "Connecting",
-                ConnectionState::EncryptedLive { .. } => "Connected",
-                ConnectionState::Disconnected => "Disconnected",
-            };
-            ui.label(format!("Return audio · {status}"));
-            if let Some(banner) = self.return_audio.banner() {
-                ui.label(banner.message);
-            }
-            if self
-                .tools
-                .call
-                .as_ref()
-                .is_some_and(|cfg| cfg.mode == AppMode::Client && !cfg.open_return_mic)
+        if live && self.tools.call_active {
+            let t = &self.session.telemetry;
+            if t.packets_sent.load(Ordering::Relaxed) > 0
+                && t.packets_received.load(Ordering::Relaxed) > 0
             {
-                let pressed = ui
+                ui.label("Two-way audio connected");
+            } else {
+                ui.label("Waiting for return audio. Enable Call on both peers and use the same app version.");
+            }
+            if !self.call_panel_open && self.config.call_push_to_talk {
+                self.talk_button_held = ui
                     .button("Hold to talk back (or hold F8)")
                     .is_pointer_button_down_on();
-                let held = ui.input(|i| i.focused && (pressed || i.key_down(egui::Key::F8)));
-                self.return_audio
-                    .dsp_state
-                    .ptt_pressed
-                    .store(held, Ordering::Relaxed);
-            }
-            if !self.return_audio.is_running() && ui.button("Retry return audio").clicked() {
-                self.tools.peer = None;
             }
         }
         ui.collapsing("Peer calls & session profiles", |ui| {
@@ -159,12 +169,10 @@ impl VoiceLinkApp {
                     ui.label(
                         "Enable on both peers. Select headphones as the output on each computer.",
                     );
-                    if self.config.mode == AppMode::Client {
-                        ui.checkbox(
-                            &mut self.config.open_return_mic,
-                            "Open receiver microphone (otherwise hold to talk)",
-                        );
-                    }
+                    ui.checkbox(
+                        &mut self.config.call_push_to_talk,
+                        "Require push to talk for this microphone",
+                    );
                 }
                 ui.checkbox(
                     &mut self.config.adaptive_jitter,
@@ -286,7 +294,6 @@ impl VoiceLinkApp {
                     }
                 });
             }
-            let t = if host && self.tools.peer.is_some() { &self.return_audio.telemetry } else { t };
             let rate = t.playback_rate.load(Ordering::Relaxed);
             let snapshot = t.preview.lock().ok().map(|clip| (clip.rate,clip.samples.len(),clip.ready()));
             if let Some((clip_rate, recorded, ready)) = snapshot {

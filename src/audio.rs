@@ -111,7 +111,7 @@ fn resolve_input_device(preferred: Option<&str>) -> Result<Device, AudioError> {
         .ok_or_else(|| AudioError::NoDevice("No microphone input device found.".to_string()))
 }
 
-fn resolve_output_device(preferred: Option<&str>) -> Result<Device, AudioError> {
+pub fn resolve_output_device(preferred: Option<&str>, call: bool) -> Result<Device, AudioError> {
     let host = cpal::default_host();
     if let Some(name) = preferred {
         if let Ok(devices) = host.output_devices() {
@@ -121,6 +121,16 @@ fn resolve_output_device(preferred: Option<&str>) -> Result<Device, AudioError> 
                 }
             }
         }
+    }
+    if call {
+        if let Some(name) = preferred {
+            return Err(AudioError::NoDevice(format!(
+                "Call output '{name}' is unavailable"
+            )));
+        }
+        return host.default_output_device().ok_or_else(|| {
+            AudioError::NoDevice("No default speaker or headphones available".into())
+        });
     }
     // Prefer virtual cable automatically if no device explicitly selected
     if let Some(virt) = find_preferred_virtual_output() {
@@ -486,7 +496,7 @@ pub struct AudioPlaybackHandle {
 
 /// Start low-latency Client playback into the virtual audio cable (e.g. VB-CABLE Input).
 pub fn start_client_playback(
-    preferred_device: Option<&str>,
+    device: Device,
     stream_sample_rate: u32,
     stream_channels: usize,
     frame_samples: usize,
@@ -494,7 +504,6 @@ pub fn start_client_playback(
     preview: Arc<std::sync::Mutex<Preview>>,
     meter_state: Arc<SharedDspState>,
 ) -> Result<(AudioPlaybackHandle, HeapProd<f32>), AudioError> {
-    let device = resolve_output_device(preferred_device)?;
     let device_name = device
         .name()
         .unwrap_or_else(|_| "Default Output".to_string());
@@ -739,7 +748,7 @@ pub fn play_monitor_audio(
     meter_state: Arc<SharedDspState>,
     preview: Option<Preview>,
 ) -> Result<(String, bool), AudioError> {
-    let device = resolve_output_device(preferred_device)?;
+    let device = resolve_output_device(preferred_device, false)?;
     let device_name = device
         .name()
         .unwrap_or_else(|_| "Default Output".to_string());

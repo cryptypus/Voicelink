@@ -162,10 +162,8 @@ pub enum IpPreference {
 #[serde(default)]
 pub struct AppConfig {
     pub profiles: std::collections::BTreeMap<String, AppConfig>,
-    #[serde(skip)]
-    pub return_peer: Option<std::net::IpAddr>,
     pub peer_call: bool,
-    pub open_return_mic: bool,
+    pub call_push_to_talk: bool,
     pub adaptive_jitter: bool,
     // General & Theme
     pub mode: AppMode,
@@ -230,9 +228,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             profiles: Default::default(),
-            return_peer: None,
             peer_call: false,
-            open_return_mic: false,
+            call_push_to_talk: false,
             adaptive_jitter: true,
             mode: AppMode::Host,
             ui_mode: UiMode::Simple,
