@@ -10,7 +10,7 @@
 # VoiceLink
 
 **Low-latency, end-to-end encrypted virtual microphone relay and P2P voice calls in Rust.**  
-Relay your microphone to another PC as a virtual mic—or start a direct private voice call—over **LAN, Tailscale, IPv6, or WAN**.
+
 
 [![Release](https://img.shields.io/badge/Release-v1.1.0-10B981?style=for-the-badge)](https://github.com/cryptypus/Voicelink/releases/tag/v1.1.0)
 [![CI](https://img.shields.io/badge/CI-Windows%20%7C%20macOS%20%7C%20Linux-3B82F6?style=for-the-badge)](.github/workflows/ci.yml)
