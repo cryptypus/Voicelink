@@ -3,8 +3,9 @@ pub const RETURN_SAMPLES: usize = 160; // 10 ms, mono PCM16
 
 pub fn encode_reply(samples: &[f32; RETURN_SAMPLES]) -> [u8; RETURN_SAMPLES * 2] {
     let mut pcm = [0; RETURN_SAMPLES * 2];
-    for (out, sample) in pcm.chunks_exact_mut(2).zip(samples) {
-        out.copy_from_slice(&((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    let (words, _) = pcm.as_chunks_mut::<2>();
+    for (out, sample) in words.iter_mut().zip(samples) {
+        *out = ((sample.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes();
     }
     pcm
 }
