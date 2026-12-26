@@ -62,6 +62,11 @@ pub struct LogEntry {
 
 /// Lock-free real-time telemetry shared between network/audio threads and the Diagnostics UI.
 pub struct SharedTelemetry {
+    pub preview: Arc<Mutex<crate::stream_quality::Preview>>,
+    pub playback_rate: AtomicU32,
+    pub late: AtomicU64,
+    pub device_events: AtomicU64,
+    pub remote_path: AtomicU32,
     pub packets_sent: AtomicU64,
     pub packets_received: AtomicU64,
     pub packets_lost: AtomicU64,
@@ -79,6 +84,11 @@ pub struct SharedTelemetry {
 impl Default for SharedTelemetry {
     fn default() -> Self {
         Self {
+            preview: Default::default(),
+            playback_rate: Default::default(),
+            late: Default::default(),
+            remote_path: Default::default(),
+            device_events: Default::default(),
             packets_sent: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             packets_lost: AtomicU64::new(0),
@@ -97,6 +107,8 @@ impl Default for SharedTelemetry {
 
 impl SharedTelemetry {
     pub fn reset_session(&self, jitter_target: usize) {
+        self.late.store(0, Ordering::Relaxed);
+        self.remote_path.store(0, Ordering::Relaxed);
         self.packets_sent.store(0, Ordering::Relaxed);
         self.packets_received.store(0, Ordering::Relaxed);
         self.packets_lost.store(0, Ordering::Relaxed);
@@ -875,6 +887,7 @@ fn run_host_session(
 
     while !stop.load(Ordering::Relaxed) {
         if capture_handle.device_disconnected.load(Ordering::Relaxed) {
+            telemetry.device_events.fetch_add(1, Ordering::Relaxed);
             emit_banner(
                 &banner,
                 &logs,
@@ -894,7 +907,10 @@ fn run_host_session(
             }
             if let Ok((pkt_type, _cseq, pt)) = cipher.decrypt_control(&recv_buf[..len]) {
                 match pkt_type {
-                    PacketType::Pong if pt.len() == 8 => {
+                    PacketType::Pong if matches!(pt.len(), 8..=10) => {
+                        if pt.len() == 10 {
+                            telemetry.remote_path.store(pt[9] as u32, Ordering::Relaxed);
+                        }
                         let sent_us = u64::from_le_bytes(pt[0..8].try_into().unwrap());
                         let now_us = session_start.elapsed().as_micros() as u64;
                         let rtt = now_us.saturating_sub(sent_us);
@@ -927,9 +943,12 @@ fn run_host_session(
 
         if last_ping.elapsed() >= Duration::from_secs(1) {
             let now_us = session_start.elapsed().as_micros() as u64;
-            if let Ok(ping_pkt) =
-                cipher.encrypt_control(PacketType::Ping, ctrl_seq, &now_us.to_le_bytes())
-            {
+            let mut probe = now_us.to_le_bytes().to_vec();
+            probe.push(
+                4 | u8::from(dsp_state.input_active())
+                    | (u8::from(telemetry.bitrate_kbps() > 0.0) << 1),
+            );
+            if let Ok(ping_pkt) = cipher.encrypt_control(PacketType::Ping, ctrl_seq, &probe) {
                 let _ = socket.send_to(&ping_pkt, target_addr);
                 ctrl_seq = ctrl_seq.saturating_add(1);
             }
@@ -1109,6 +1128,9 @@ fn run_client_session(
 
         let norm_ip = normalize_ip(src.ip());
 
+        if cfg.return_peer.is_some_and(|peer| peer != norm_ip) {
+            continue;
+        }
         match PacketType::from_u8(pkt[4]) {
             Some(PacketType::Hello) => {
                 let Ok(host_nonce) = handshake::parse_hello(pkt) else {
@@ -1265,6 +1287,7 @@ fn run_client_active_stream(
         channels,
         frame_samples,
         cfg.jitter_target_packets,
+        Arc::clone(&telemetry.preview),
         Arc::clone(dsp_state),
     ) {
         Ok(pair) => pair,
@@ -1274,6 +1297,9 @@ fn run_client_active_stream(
         }
     };
 
+    telemetry
+        .playback_rate
+        .store(playback.hw_sample_rate, Ordering::Relaxed);
     let mut opus_dec = if codec == CodecMode::Opus {
         OpusDecoder::new(sample_rate as i32, channels).ok()
     } else {
@@ -1314,10 +1340,13 @@ fn run_client_active_stream(
     let mut bytes_since_tick: u64 = 0;
     let mut expected_next_seq: Option<u64> = None;
 
-    let max_jitter_samples = (cfg.jitter_target_packets.clamp(2, 8) * 2 + 2) * samples_per_packet;
+    let mut buffer = crate::stream_quality::AdaptiveBuffer::new(cfg.jitter_target_packets);
+    let mut last_request = None;
+    let mut last_rx_count = 0;
 
     while !stop.load(Ordering::Relaxed) {
         if playback.device_disconnected.load(Ordering::Relaxed) {
+            telemetry.device_events.fetch_add(1, Ordering::Relaxed);
             emit_banner(
                 banner,
                 logs,
@@ -1338,6 +1367,27 @@ fn run_client_active_stream(
 
         let dt = last_rate_tick.elapsed().as_secs_f32();
         if dt >= 1.0 {
+            if cfg.adaptive_jitter {
+                let previous_target = buffer.target;
+                buffer.observe(underruns);
+                telemetry
+                    .jitter_target_packets
+                    .store(buffer.target, Ordering::Relaxed);
+                playback
+                    .jitter
+                    .target_samples
+                    .store(buffer.target * samples_per_packet, Ordering::Relaxed);
+                if buffer.target > previous_target {
+                    playback.jitter.primed.store(false, Ordering::Relaxed);
+                } else if buffer.target < previous_target
+                    && fill_samples > buffer.target * samples_per_packet
+                {
+                    playback
+                        .jitter
+                        .skip_samples
+                        .store(samples_per_packet, Ordering::Relaxed);
+                }
+            }
             let kbps = (bytes_since_tick as f32 * 8.0) / (dt * 1000.0);
             telemetry.set_bitrate_kbps(kbps);
             bytes_since_tick = 0;
@@ -1391,6 +1441,9 @@ fn run_client_active_stream(
                         let gap = (verified_hdr.seq - exp).min(64);
                         telemetry.packets_lost.fetch_add(gap, Ordering::Relaxed);
                         expected_next_seq = Some(verified_hdr.seq + 1);
+                    } else if verified_hdr.seq < exp {
+                        telemetry.late.fetch_add(1, Ordering::Relaxed);
+                        continue;
                     } else if verified_hdr.seq == exp {
                         expected_next_seq = Some(exp + 1);
                     }
@@ -1417,9 +1470,9 @@ fn run_client_active_stream(
                 };
 
                 let occupied = audio_prod.occupied_len();
-                if occupied + decoded_samples > max_jitter_samples {
+                if occupied + decoded_samples > (buffer.target * 2 + 2) * samples_per_packet {
                     let excess = (occupied + decoded_samples)
-                        .saturating_sub(cfg.jitter_target_packets * samples_per_packet);
+                        .saturating_sub(buffer.target * samples_per_packet);
                     playback
                         .jitter
                         .skip_samples
@@ -1430,8 +1483,21 @@ fn run_client_active_stream(
                 let _ = audio_prod.push_slice(&decode_f32[..decoded_samples]);
             }
             Some(PacketType::Ping) => {
-                if let Ok((PacketType::Ping, pseq, pt)) = cipher.decrypt_control(pkt) {
+                if let Ok((PacketType::Ping, pseq, mut pt)) = cipher.decrypt_control(pkt) {
                     last_packet_at = Instant::now();
+                    if last_request.is_some_and(|last| pseq <= last) {
+                        continue;
+                    }
+                    last_request = Some(pseq);
+                    if pt.len() == 9 {
+                        telemetry.remote_path.store(pt[8] as u32, Ordering::Relaxed);
+                        let count = telemetry.packets_received.load(Ordering::Relaxed);
+                        pt.push(
+                            4 | u8::from(count > last_rx_count)
+                                | (u8::from(dsp_state.output_active()) << 1),
+                        );
+                        last_rx_count = count;
+                    }
                     if let Ok(pong) = cipher.encrypt_control(PacketType::Pong, pseq, &pt) {
                         let _ = socket.send_to(&pong, peer);
                     }
@@ -1453,6 +1519,12 @@ fn run_client_active_stream(
     }
 
     drop(playback);
+    telemetry.playback_rate.store(0, Ordering::Relaxed);
+    if let Ok(mut clip) = telemetry.preview.lock() {
+        if !clip.ready() {
+            *clip = Default::default();
+        }
+    }
     drop(cipher);
 }
 

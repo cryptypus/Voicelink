@@ -40,7 +40,8 @@ keyring = { version = "3", features = ["windows-native", "apple-native", "sync-s
 # Error Handling
 thiserror = "2"
 
-# System Tray Support
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = "0.19"
 
 [target.'cfg(windows)'.dependencies]

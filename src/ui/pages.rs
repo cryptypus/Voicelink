@@ -1620,8 +1620,12 @@ pub fn render_audio_devices_page(app: &mut VoiceLinkApp, ui: &mut Ui, p: &Studio
         setting_row(
             ui,
             p,
-            "Push-to-Talk (Global Hotkey)",
-            "Transmit audio only while the chosen key is held (works in background on Windows)",
+            "Push-to-Talk",
+            if cfg!(windows) {
+                "Hold the selected global hotkey to transmit"
+            } else {
+                "Hold F9 while the VoiceLink window is focused to transmit"
+            },
             250.0,
             |ui, _| {
                 if toggle_switch(ui, p, &mut app.config.ptt_enabled).changed() {
@@ -1630,7 +1634,7 @@ pub fn render_audio_devices_page(app: &mut VoiceLinkApp, ui: &mut Ui, p: &Studio
                         .store(app.config.ptt_enabled, Ordering::Relaxed);
                     app.save_config_quiet();
                 }
-                if app.config.ptt_enabled {
+                if cfg!(windows) && app.config.ptt_enabled {
                     ui.add_space(8.0);
                     egui::ComboBox::from_id_salt("ptt_key_dev_combo")
                         .selected_text(app.config.ptt_key.label())
@@ -2318,6 +2322,7 @@ pub fn render_security_page(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalet
 
         card_divider(ui, p);
 
+        #[cfg(any(windows, target_os = "macos"))]
         setting_row(
             ui,
             p,

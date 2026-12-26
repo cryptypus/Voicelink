@@ -1,5 +1,6 @@
 pub mod icons;
 pub mod pages;
+mod session_tools;
 pub mod theme;
 pub mod widgets;
 
@@ -29,7 +30,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(any(windows, target_os = "macos"))]
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+#[cfg(any(windows, target_os = "macos"))]
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use zeroize::Zeroizing;
 
@@ -66,6 +69,9 @@ pub struct VoiceLinkApp {
 
     pub dsp_state: Arc<SharedDspState>,
     pub session: SessionManager,
+    return_audio: SessionManager,
+    call_password: Zeroizing<String>,
+    tools: session_tools::SessionTools,
     pub upnp: UpnpManager,
     pub discovery: LanDiscovery,
     pub tailscale: TailscaleManager,
@@ -88,6 +94,7 @@ pub struct VoiceLinkApp {
     last_frame: Instant,
 
     // Native tray handle + Win32 HWND for bulletproof Hide/Restore from Tray
+    #[cfg(any(windows, target_os = "macos"))]
     _tray_icon: Option<TrayIcon>,
     tray_stop: Arc<AtomicBool>,
     quit_requested: Arc<AtomicBool>,
@@ -127,6 +134,7 @@ impl VoiceLinkApp {
         let tray_stop = Arc::new(AtomicBool::new(false));
         let quit_requested = Arc::new(AtomicBool::new(false));
 
+        #[cfg(any(windows, target_os = "macos"))]
         let tray_icon = setup_system_tray(
             cc.egui_ctx.clone(),
             Arc::clone(&dsp_state),
@@ -148,6 +156,9 @@ impl VoiceLinkApp {
             page: NavPage::Mixer,
             dsp_state,
             session,
+            tools: Default::default(),
+            return_audio: SessionManager::new(Arc::new(SharedDspState::default())),
+            call_password: Default::default(),
             upnp: UpnpManager::new(),
             discovery: LanDiscovery::new(),
             tailscale: TailscaleManager::new(),
@@ -164,6 +175,7 @@ impl VoiceLinkApp {
             latency_history,
             last_history_tick: Instant::now(),
             last_frame: Instant::now(),
+            #[cfg(any(windows, target_os = "macos"))]
             _tray_icon: tray_icon,
             tray_stop,
             quit_requested,
@@ -176,8 +188,16 @@ impl VoiceLinkApp {
     }
 
     pub fn refresh_audio_devices(&mut self) {
-        self.input_devices = list_input_devices();
-        self.output_devices = list_output_devices();
+        let inputs = list_input_devices();
+        let outputs = list_output_devices();
+        if inputs != self.input_devices || outputs != self.output_devices {
+            self.session
+                .telemetry
+                .device_events
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.input_devices = inputs;
+        self.output_devices = outputs;
     }
 
     pub fn save_config_quiet(&self) {
@@ -205,6 +225,9 @@ impl VoiceLinkApp {
     pub fn set_mode(&mut self, mode: AppMode) {
         if self.config.mode == mode {
             return;
+        }
+        if self.session.is_running() || self.return_audio.is_running() {
+            self.stop_session();
         }
         self.config.mode = mode;
         self.upnp.unmap_sync();
@@ -236,6 +259,12 @@ impl VoiceLinkApp {
     }
 
     pub fn start_session(&mut self) {
+        self.prepare_call();
+        if self.config.peer_call {
+            self.call_password = self.password.clone();
+        } else {
+            self.call_password = Default::default();
+        }
         self.save_config_quiet();
         if self.config.remember_password {
             self.sync_password_to_keyring();
@@ -254,6 +283,9 @@ impl VoiceLinkApp {
     }
 
     pub fn stop_session(&mut self) {
+        self.return_audio.stop();
+        self.tools.clear_call();
+        self.call_password = Default::default();
         self.session.stop();
         self.upnp.unmap_sync();
         if self.config.mode == AppMode::Client {
@@ -262,6 +294,7 @@ impl VoiceLinkApp {
     }
 
     /// Hide the main window cleanly into the Windows System Tray (restorable anytime via background tray thread!).
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn hide_to_tray(&self, ctx: &egui::Context) {
         #[cfg(windows)]
         if let Some(hwnd) = self.win_hwnd {
@@ -310,12 +343,17 @@ impl VoiceLinkApp {
         });
     }
 
-    fn poll_global_ptt(&self) {
+    fn poll_ptt(&self, _ctx: &egui::Context) {
+        if !self.config.ptt_enabled {
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            let pressed = _ctx.input(|i| i.focused && i.key_down(egui::Key::F9));
+            self.dsp_state.ptt_pressed.store(pressed, Ordering::Relaxed);
+        }
         #[cfg(windows)]
         {
-            if !self.config.ptt_enabled {
-                return;
-            }
             let vk = self.config.ptt_key.win_vk();
             let pressed = unsafe {
                 (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16)
@@ -491,6 +529,14 @@ impl VoiceLinkApp {
                     // Right: Status Pill + Monitor Headphones + Master Mute + Theme + Hide to Tray
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Working Hide-to-Tray button
+                        #[cfg(target_os = "linux")]
+                        if icon_button(ui, p, FluentIcon::Tray, "", false)
+                            .on_hover_text("Minimize VoiceLink")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        #[cfg(any(windows, target_os = "macos"))]
                         if self._tray_icon.is_some()
                             && icon_button(ui, p, FluentIcon::Tray, "", false)
                                 .on_hover_text("Hide to System Tray (click tray icon to restore)")
@@ -833,7 +879,8 @@ impl eframe::App for VoiceLinkApp {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
 
-        self.poll_global_ptt();
+        self.tick_session_tools();
+        self.poll_ptt(ctx);
         self.update_meters(dt);
 
         if let Some((lvl, msg)) = self.ping_result.lock().ok().and_then(|mut s| s.take()) {
@@ -874,6 +921,7 @@ impl eframe::App for VoiceLinkApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
+                        self.render_session_tools(ui);
                         if self.config.ui_mode == UiMode::Simple {
                             pages::render_simple_dashboard(self, ui, &palette);
                         } else {
@@ -917,6 +965,7 @@ fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
 
 /// Set up native System Tray icon AND spawn a dedicated background listener thread so
 /// tray clicks & menu items ALWAYS work even while the window is hidden (`SW_HIDE`).
+#[cfg(any(windows, target_os = "macos"))]
 fn setup_system_tray(
     egui_ctx: egui::Context,
     dsp_state: Arc<SharedDspState>,
@@ -999,6 +1048,7 @@ fn setup_system_tray(
     Some(tray_icon)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn build_tray_rgba_icon() -> Option<Icon> {
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
