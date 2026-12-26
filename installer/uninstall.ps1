@@ -1,7 +1,8 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Cleanly uninstalls VoiceLink, its shortcuts, and any VoiceLink Windows Firewall rule.
+    Run directly from PowerShell:
+        irm https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/uninstall.ps1 | iex
 #>
 $ErrorActionPreference = "SilentlyContinue"
 

@@ -1,4 +1,3 @@
-﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     One-line Windows installer for VoiceLink (https://github.com/cryptypus/Voicelink).
@@ -48,20 +47,35 @@ if ($LocalExe) {
 } else {
     $DownloadUrl = "https://github.com/$Repo/releases/latest/download/voicelink.exe"
     Write-Host "  [1/3] Downloading latest VoiceLink from GitHub Releases..." -ForegroundColor White
+    $Downloaded = $false
     try {
         Invoke-WebRequest -Uri $DownloadUrl -OutFile $TargetExe -UseBasicParsing
+        $Downloaded = $true
     } catch {
         # Fallback to portable ZIP asset if raw voicelink.exe isn't uploaded
         $ZipUrl = "https://github.com/$Repo/releases/latest/download/voicelink-windows-x64-portable.zip"
         $TmpZip = Join-Path $env:TEMP "voicelink-portable.zip"
         $TmpDir = Join-Path $env:TEMP "voicelink-extract"
         Write-Host "        Trying portable ZIP release..." -ForegroundColor DarkGray
-        Invoke-WebRequest -Uri $ZipUrl -OutFile $TmpZip -UseBasicParsing
-        if (Test-Path $TmpDir) { Remove-Item -Recurse -Force $TmpDir }
-        Expand-Archive -Path $TmpZip -DestinationPath $TmpDir -Force
-        Copy-Item -Path (Join-Path $TmpDir "voicelink.exe") -Destination $TargetExe -Force
-        Remove-Item -Force $TmpZip -ErrorAction SilentlyContinue
-        Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
+        try {
+            Invoke-WebRequest -Uri $ZipUrl -OutFile $TmpZip -UseBasicParsing
+            if (Test-Path $TmpDir) { Remove-Item -Recurse -Force $TmpDir }
+            Expand-Archive -Path $TmpZip -DestinationPath $TmpDir -Force
+            Copy-Item -Path (Join-Path $TmpDir "voicelink.exe") -Destination $TargetExe -Force
+            Remove-Item -Force $TmpZip -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
+            $Downloaded = $true
+        } catch {
+            $Downloaded = $false
+        }
+    }
+
+    if (-not $Downloaded) {
+        Write-Host ""
+        Write-Host "  [!] Could not download a published release from GitHub yet." -ForegroundColor Red
+        Write-Host "      Check https://github.com/$Repo/releases (a new build may still be finishing)." -ForegroundColor Yellow
+        Write-Host ""
+        return
     }
 }
 
@@ -78,7 +92,7 @@ foreach ($LinkPath in @(
     $Shortcut = $WshShell.CreateShortcut($LinkPath)
     $Shortcut.TargetPath = $TargetExe
     $Shortcut.WorkingDirectory = $InstallDir
-    $Shortcut.Description = "VoiceLink — Encrypted Low-Latency Virtual Microphone"
+    $Shortcut.Description = "VoiceLink - Encrypted Low-Latency Virtual Microphone"
     $Shortcut.Save()
 }
 
