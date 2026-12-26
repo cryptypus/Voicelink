@@ -5,7 +5,7 @@
         irm https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install.ps1 | iex
 #>
 param(
-    [int]$UdpPort = 48000,
+    [int]$UdpPort = 48001,
     [switch]$SkipLaunch
 )
 
@@ -92,12 +92,12 @@ foreach ($LinkPath in @(
     $Shortcut = $WshShell.CreateShortcut($LinkPath)
     $Shortcut.TargetPath = $TargetExe
     $Shortcut.WorkingDirectory = $InstallDir
-    $Shortcut.Description = "VoiceLink - Encrypted Low-Latency Virtual Microphone"
+    $Shortcut.Description = "VoiceLink - Encrypted Voice Calls"
     $Shortcut.Save()
 }
 
 # Add Windows Firewall rule automatically if running as Administrator
-Write-Host "  [3/3] Checking firewall & virtual microphone..." -ForegroundColor White
+Write-Host "  [3/3] Checking firewall..." -ForegroundColor White
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator
 )
@@ -109,17 +109,8 @@ if ($IsAdmin) {
     }
     Write-Host "  [OK]  Windows Firewall allows inbound UDP $UdpPort." -ForegroundColor Green
 } else {
-    Write-Host "  [i]   On the Receiver PC, allow UDP $UdpPort in an Admin PowerShell if blocked:" -ForegroundColor Yellow
+    Write-Host "  [i]   On the computer creating the call, allow UDP $UdpPort in an Admin PowerShell if blocked:" -ForegroundColor Yellow
     Write-Host "        New-NetFirewallRule -DisplayName 'VoiceLink UDP $UdpPort' -Direction Inbound -Protocol UDP -LocalPort $UdpPort -Action Allow" -ForegroundColor DarkGray
-}
-
-# Check for VB-CABLE
-$AudioDevices = Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
-if ($AudioDevices -match "VB-Audio") {
-    Write-Host "  [OK]  VB-CABLE Virtual Audio Device detected!" -ForegroundColor Green
-} else {
-    Write-Host "  [i]   VB-CABLE not detected (needed on the Receiver PC so apps see a virtual mic):" -ForegroundColor Yellow
-    Write-Host "        https://vb-audio.com/Cable/" -ForegroundColor Cyan
 }
 
 Write-Host ""

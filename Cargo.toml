@@ -2,7 +2,7 @@
 name = "voicelink"
 version = "1.0.1"
 edition = "2021"
-description = "Ultra-low-latency, end-to-end encrypted virtual microphone streaming over LAN, Tailscale, IPv6, and WAN"
+description = "Direct encrypted voice calls and chat"
 authors = ["Aditya Sharma"]
 repository = "https://github.com/cryptypus/Voicelink"
 license = "MIT"
@@ -19,10 +19,8 @@ ringbuf = "0.4"
 # Optional Pure-Rust Opus Codec (zero C dependencies)
 rusty-opus = "1"
 
-# Networking & Discovery
+# Direct UDP
 socket2 = { version = "0.5", features = ["all"] }
-igd-next = "0.15"
-mdns-sd = "0.11"
 local-ip-address = "0.6"
 
 # Cryptography & Security Hygiene
@@ -37,22 +35,8 @@ toml = "0.8"
 directories = "5"
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 
-# Error Handling
-thiserror = "2"
-
-
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-tray-icon = "0.19"
-
 [target.'cfg(windows)'.dependencies]
-raw-window-handle = "0.6"
-windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_Graphics_Dwm",
-] }
-window-vibrancy = "0.5"
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 [profile.release]
 opt-level = 3
@@ -60,3 +44,6 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xinput"] }

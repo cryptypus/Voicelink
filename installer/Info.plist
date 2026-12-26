@@ -7,6 +7,6 @@
     <key>CFBundleName</key>
     <string>VoiceLink</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>VoiceLink uses your microphone to send audio to the receiver you select.</string>
+    <string>VoiceLink uses your microphone to send audio to the person you call.</string>
 </dict>
 </plist>
