@@ -57,15 +57,21 @@ jobs:
       - name: Build macOS release
         run: cargo build --release --locked
 
-      - name: Package macOS tarball
+      - name: Package macOS portable ZIP & tarball
         run: |
+          mkdir -p dist
+          cp target/release/voicelink README.md LICENSE installer/install.sh dist/
+          chmod +x dist/voicelink dist/install.sh
+          (cd dist && zip -r ../voicelink-macos-arm64-portable.zip .)
           tar -czf voicelink-macos-arm64.tar.gz -C target/release voicelink
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: macos-arm64
-          path: voicelink-macos-arm64.tar.gz
+          path: |
+            voicelink-macos-arm64-portable.zip
+            voicelink-macos-arm64.tar.gz
 
   build-linux:
     runs-on: ubuntu-latest
@@ -77,22 +83,28 @@ jobs:
           sudo apt-get install -y \
             libasound2-dev libgtk-3-dev libayatana-appindicator3-dev \
             libxdo-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libssl-dev pkg-config
+            libxkbcommon-dev libssl-dev pkg-config zip
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Build Linux release
         run: cargo build --release --locked
 
-      - name: Package Linux tarball
+      - name: Package Linux portable ZIP & tarball
         run: |
+          mkdir -p dist
+          cp target/release/voicelink README.md LICENSE installer/install.sh dist/
+          chmod +x dist/voicelink dist/install.sh
+          (cd dist && zip -r ../voicelink-linux-x64-portable.zip .)
           tar -czf voicelink-linux-x64.tar.gz -C target/release voicelink
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: linux-x64
-          path: voicelink-linux-x64.tar.gz
+          path: |
+            voicelink-linux-x64-portable.zip
+            voicelink-linux-x64.tar.gz
 
   publish-release:
     needs: [build-windows, build-macos, build-linux]

@@ -85,12 +85,11 @@ This downloads the latest `voicelink.exe` from [GitHub Releases](https://github.
 curl -fsSL https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install.sh | bash
 ```
 
-### Prebuilt Installers & Portable Downloads
+### Prebuilt Installers & Portable ZIP Downloads
 Download directly from [GitHub Releases](https://github.com/cryptypus/Voicelink/releases):
-- **Windows Setup Wizard:** `VoiceLink-Setup-1.0.0-x64.exe`
-- **Windows Standalone / Portable:** `voicelink.exe` or `voicelink-windows-x64-portable.zip`
-- **macOS:** `voicelink-macos-arm64.tar.gz`
-- **Linux:** `voicelink-linux-x64.tar.gz`
+- **Windows:** `voicelink-windows-x64-portable.zip`, `VoiceLink-Setup-1.0.1-x64.exe`, or standalone `voicelink.exe`
+- **macOS (Apple Silicon):** `voicelink-macos-arm64-portable.zip` (or `.tar.gz`)
+- **Linux (x64):** `voicelink-linux-x64-portable.zip` (or `.tar.gz`)
 
 ### Build From Source
 ```bash
