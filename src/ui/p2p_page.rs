@@ -1,5 +1,5 @@
 use crate::config::{CodecMode, P2pCallRole};
-use crate::crypto::{compute_room_hash, generate_passphrase};
+use crate::crypto::generate_passphrase;
 use crate::network::BannerLevel;
 use crate::p2p_call::{
     build_invite_link, parse_invite_link, HotkeyRecordResult, P2pCallState, SignalQuality,
@@ -36,7 +36,6 @@ pub struct P2pUiState {
     pub passphrase: Zeroizing<String>,
     pub show_passphrase: bool,
     pub port_input: String,
-    pub expected_room_hash: Option<String>,
     pub copied_feedback: Option<(String, Instant)>,
     pub active_popover: Option<DockPopover>,
     pub recording_hotkey: Option<HotkeySlot>,
@@ -52,7 +51,6 @@ impl P2pUiState {
             passphrase: Zeroizing::new(String::new()),
             show_passphrase: false,
             port_input: initial_port.to_string(),
-            expected_room_hash: None,
             copied_feedback: None,
             active_popover: None,
             recording_hotkey: None,
@@ -178,779 +176,681 @@ fn render_lobby_view(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalette) {
             ui.add_space(side_pad);
         }
 
-        ui.allocate_ui_with_layout(
-            Vec2::new(col_w, 0.0),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                ui.set_width(col_w);
-                let inner_w = (col_w - 48.0).max(280.0);
+        ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+            ui.set_width(col_w);
+            let inner_w = (col_w - 48.0).max(280.0);
 
-                Frame::new()
-                    .fill(p.card_bg)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(24, 20))
-                    .show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            Frame::new()
+                .fill(p.card_bg)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::symmetric(24, 20))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
-                        // 1. Header
-                        ui.horizontal(|ui| {
-                            let (badge_r, _) =
-                                ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(badge_r.center(), 18.0, p.emerald_soft);
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(badge_r.center(), Vec2::splat(16.0)),
-                                FluentIcon::Phone,
-                                p.emerald,
-                            );
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(
-                                    RichText::new("Voice Call")
-                                        .size(17.5)
-                                        .strong()
-                                        .color(p.text_primary),
-                                );
-                                ui.label(
-                                    RichText::new("Private encrypted voice call with a friend")
-                                        .size(11.8)
-                                        .color(p.text_muted),
-                                );
-                            });
-                        });
-
-                        // 2. Full-Width Start Call / Join Call Switcher
-                        Frame::new()
-                            .fill(p.chrome_bg)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(Margin::same(3))
-                            .show(ui, |ui| {
-                                let tab_gap = 4.0;
-                                let tab_w = ((inner_w - 6.0 - tab_gap) * 0.5).max(100.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = tab_gap;
-                                    for (role_opt, label) in [
-                                        (P2pCallRole::Host, "Start a Call"),
-                                        (P2pCallRole::Join, "Join a Call"),
-                                    ] {
-                                        let active = app.config.p2p_call.role == role_opt;
-                                        let fill = if active {
-                                            p.accent
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        };
-                                        let fg = if active {
-                                            Color32::WHITE
-                                        } else {
-                                            p.text_muted
-                                        };
-                                        let resp = ui.add(
-                                            egui::Button::new(
-                                                RichText::new(label)
-                                                    .size(12.8)
-                                                    .strong()
-                                                    .color(fg),
-                                            )
-                                            .fill(fill)
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(6))
-                                            .min_size(Vec2::new(tab_w, 30.0)),
-                                        );
-                                        if resp.clicked() && !active {
-                                            app.config.p2p_call.role = role_opt;
-                                            app.save_config_quiet();
-                                        }
-                                    }
-                                });
-                            });
-
-                        // 3. Your Name
-                        ui.label(RichText::new("Your Name").size(11.8).color(p.text_muted));
-                        let name_resp = ui.add_sized(
-                            Vec2::new(inner_w, 32.0),
-                            egui::TextEdit::singleline(&mut app.config.p2p_call.display_name)
-                                .hint_text("Enter your name...")
-                                .char_limit(32),
+                    // 1. Header
+                    ui.horizontal(|ui| {
+                        let (badge_r, _) =
+                            ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(badge_r.center(), 18.0, p.emerald_soft);
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(badge_r.center(), Vec2::splat(16.0)),
+                            FluentIcon::Phone,
+                            p.emerald,
                         );
-                        if name_resp.changed() {
-                            app.save_config_quiet();
-                        }
-
-                        // 4. Join Mode: Invite Link / Friend's Address
-                        if app.config.p2p_call.role == P2pCallRole::Join {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
-                                RichText::new("Invite Link or Friend's Address")
+                                RichText::new("Voice Call")
+                                    .size(17.5)
+                                    .strong()
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new("Private encrypted voice call with a friend")
                                     .size(11.8)
                                     .color(p.text_muted),
                             );
-                            ui.horizontal(|ui| {
-                                let paste_w = 72.0;
-                                let gap = 8.0;
-                                let edit_w = (inner_w - paste_w - gap).max(140.0);
-                                ui.spacing_mut().item_spacing.x = gap;
+                        });
+                    });
 
-                                let resp = ui.add_sized(
-                                    Vec2::new(edit_w, 32.0),
-                                    egui::TextEdit::singleline(
-                                        &mut app.config.p2p_call.target_address,
-                                    )
-                                    .hint_text("Paste invite link or friend's IP..."),
-                                );
-                                if resp.changed() {
-                                    if app
-                                        .config
-                                        .p2p_call
-                                        .target_address
-                                        .trim()
-                                        .to_ascii_lowercase()
-                                        .starts_with("voicelink://")
-                                    {
-                                        let raw = app.config.p2p_call.target_address.clone();
-                                        apply_parsed_invite(app, &raw);
+                    // 2. Full-Width Start Call / Join Call Switcher
+                    Frame::new()
+                        .fill(p.chrome_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::same(3))
+                        .show(ui, |ui| {
+                            let tab_gap = 4.0;
+                            let tab_w = ((inner_w - 6.0 - tab_gap) * 0.5).max(100.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = tab_gap;
+                                for (role_opt, label) in [
+                                    (P2pCallRole::Host, "Start a Call"),
+                                    (P2pCallRole::Join, "Join a Call"),
+                                ] {
+                                    let active = app.config.p2p_call.role == role_opt;
+                                    let fill = if active {
+                                        p.accent
                                     } else {
-                                        app.p2p_ui.expected_room_hash = None;
+                                        Color32::TRANSPARENT
+                                    };
+                                    let fg = if active { Color32::WHITE } else { p.text_muted };
+                                    let resp = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(label).size(12.8).strong().color(fg),
+                                        )
+                                        .fill(fill)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(tab_w, 30.0)),
+                                    );
+                                    if resp.clicked() && !active {
+                                        app.config.p2p_call.role = role_opt;
                                         app.save_config_quiet();
                                     }
                                 }
-
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Paste")
-                                                .size(12.2)
-                                                .color(p.text_primary),
-                                        )
-                                        .fill(p.surface_bg)
-                                        .stroke(Stroke::new(1.0_f32, p.border))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .min_size(Vec2::new(paste_w, 32.0)),
-                                    )
-                                    .on_hover_text("Paste invite link from clipboard")
-                                    .clicked()
-                                {
-                                    paste_invite_from_clipboard(app);
-                                }
                             });
+                        });
 
-                            if let Some(ref exp_hash) = app.p2p_ui.expected_room_hash {
-                                let cur_hash = if app.p2p_ui.passphrase.trim().len() >= 4 {
-                                    Some(compute_room_hash(app.p2p_ui.passphrase.as_str()))
-                                } else {
-                                    None
-                                };
-                                let matched = cur_hash.as_deref() == Some(exp_hash.as_str());
-                                ui.label(
-                                    RichText::new(if matched {
-                                        format!("Room #{exp_hash} code matched")
-                                    } else {
-                                        format!("Invite expects Room #{exp_hash} — enter the shared code below")
-                                    })
-                                    .size(11.2)
-                                    .color(if matched { p.emerald } else { p.amber }),
-                                );
-                            }
+                    // 3. Your Name
+                    ui.label(RichText::new("Your Name").size(11.8).color(p.text_muted));
+                    let name_resp = ui.add_sized(
+                        Vec2::new(inner_w, 32.0),
+                        egui::TextEdit::singleline(&mut app.config.p2p_call.display_name)
+                            .hint_text("Enter your name...")
+                            .char_limit(32),
+                    );
+                    if name_resp.changed() {
+                        app.save_config_quiet();
+                    }
 
-                            if ts.running && !ts.peers.is_empty() {
-                                ui.horizontal_wrapped(|ui| {
-                                    for peer in ts.peers.iter().take(6) {
-                                        if let Some(ip4) = peer.ipv4 {
-                                            let dot = if peer.online {
-                                                p.emerald
-                                            } else {
-                                                p.text_muted
-                                            };
-                                            if quick_chip(ui, p, dot, &peer.hostname) {
-                                                app.config.p2p_call.target_address =
-                                                    ip4.to_string();
-                                                app.save_config_quiet();
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                        }
-
-                        // 5. Room Secret Code
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(inner_w, 18.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.label(
-                                    RichText::new("Room Secret Code")
-                                        .size(11.8)
-                                        .color(p.text_muted),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Generate")
-                                                    .size(11.3)
-                                                    .color(p.accent),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        *app.p2p_ui.passphrase = generate_passphrase();
-                                    }
-                                });
-                            },
+                    // 4. Join Mode: Invite Link / Friend's Address
+                    if app.config.p2p_call.role == P2pCallRole::Join {
+                        ui.label(
+                            RichText::new("Invite Link or Friend's Address")
+                                .size(11.8)
+                                .color(p.text_muted),
                         );
-
                         ui.horizontal(|ui| {
-                            let eye_w = 34.0;
+                            let paste_w = 72.0;
                             let gap = 8.0;
-                            let field_w = (inner_w - eye_w - gap).max(160.0);
+                            let edit_w = (inner_w - paste_w - gap).max(140.0);
                             ui.spacing_mut().item_spacing.x = gap;
 
-                            ui.add_sized(
-                                Vec2::new(field_w, 32.0),
-                                egui::TextEdit::singleline(&mut *app.p2p_ui.passphrase)
-                                    .password(!app.p2p_ui.show_passphrase)
-                                    .hint_text("Both friends type the same secret code..."),
+                            let resp = ui.add_sized(
+                                Vec2::new(edit_w, 32.0),
+                                egui::TextEdit::singleline(&mut app.config.p2p_call.target_address)
+                                    .hint_text("Paste invite link or friend's IP..."),
                             );
-                            let eye = if app.p2p_ui.show_passphrase {
-                                FluentIcon::EyeOff
-                            } else {
-                                FluentIcon::Eye
-                            };
-                            let (er, eresp) =
-                                ui.allocate_exact_size(Vec2::new(eye_w, 32.0), Sense::click());
-                            if ui.is_rect_visible(er) {
-                                ui.painter().rect(
-                                    er,
-                                    CornerRadius::same(7),
-                                    if eresp.hovered() {
-                                        p.hover_bg
-                                    } else {
-                                        p.surface_bg
-                                    },
-                                    Stroke::new(1.0_f32, p.border),
-                                    StrokeKind::Inside,
-                                );
-                                paint_icon(
-                                    ui.painter(),
-                                    Rect::from_center_size(er.center(), Vec2::splat(15.0)),
-                                    eye,
-                                    p.text_muted,
-                                );
+                            if resp.changed() {
+                                if app
+                                    .config
+                                    .p2p_call
+                                    .target_address
+                                    .trim()
+                                    .to_ascii_lowercase()
+                                    .starts_with("voicelink://")
+                                {
+                                    let raw = app.config.p2p_call.target_address.clone();
+                                    apply_parsed_invite(app, &raw);
+                                } else {
+                                    app.save_config_quiet();
+                                }
                             }
-                            if eresp.on_hover_text("Show or hide code").clicked() {
-                                app.p2p_ui.show_passphrase = !app.p2p_ui.show_passphrase;
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Paste").size(12.2).color(p.text_primary),
+                                    )
+                                    .fill(p.surface_bg)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(paste_w, 32.0)),
+                                )
+                                .on_hover_text("Paste invite link from clipboard")
+                                .clicked()
+                            {
+                                paste_invite_from_clipboard(app);
                             }
                         });
 
-                        // Host quick-share strip
-                        if app.config.p2p_call.role == P2pCallRole::Host {
+                        if ts.running && !ts.peers.is_empty() {
                             ui.horizontal_wrapped(|ui| {
-                                let port = app.config.p2p_call.port;
-                                let best_host = ts_ip.as_deref().unwrap_or(lan_ip.as_str());
-                                let can_invite = app.p2p_ui.passphrase.trim().len() >= 4;
-
-                                ui.add_enabled_ui(can_invite, |ui| {
-                                    if icon_button(
-                                        ui,
-                                        p,
-                                        FluentIcon::Copy,
-                                        "Copy Invite Link",
-                                        false,
-                                    )
-                                    .clicked()
-                                    {
-                                        let link = build_invite_link(
-                                            best_host,
-                                            port,
-                                            app.p2p_ui.passphrase.as_str(),
-                                        );
-                                        ui.ctx().copy_text(link);
-                                        app.p2p_ui.set_copied("Invite copied!");
+                                for peer in ts.peers.iter().take(6) {
+                                    if let Some(ip4) = peer.ipv4 {
+                                        let dot =
+                                            if peer.online { p.emerald } else { p.text_muted };
+                                        if quick_chip(ui, p, dot, &peer.hostname) {
+                                            app.config.p2p_call.target_address = ip4.to_string();
+                                            app.save_config_quiet();
+                                        }
                                     }
-                                });
-
-                                if quick_chip(ui, p, p.accent, &format!("LAN {lan_ip}")) {
-                                    ui.ctx().copy_text(format!("{lan_ip}:{port}"));
-                                    app.p2p_ui.set_copied("LAN IP copied!");
-                                }
-                                if let Some(ref ts4) = ts_ip {
-                                    if quick_chip(ui, p, p.emerald, &format!("Tailscale {ts4}")) {
-                                        ui.ctx().copy_text(format!("{ts4}:{port}"));
-                                        app.p2p_ui.set_copied("Tailscale IP copied!");
-                                    }
-                                }
-                                if let Some(v6) = v6_ip {
-                                    if quick_chip(ui, p, p.emerald, "Copy IPv6") {
-                                        ui.ctx().copy_text(format!("[{v6}]:{port}"));
-                                        app.p2p_ui.set_copied("IPv6 copied!");
-                                    }
-                                }
-                                if let Some(msg) = app.p2p_ui.copied_message() {
-                                    ui.label(
-                                        RichText::new(msg)
-                                            .size(11.3)
-                                            .strong()
-                                            .color(p.emerald),
-                                    );
                                 }
                             });
                         }
+                    }
 
-                        // 6. Clean Recessed Voice & Audio Setup Sub-Card (Full-Width Readable Pickers!)
-                        ui.add_space(2.0);
-                        Frame::new()
-                            .fill(p.chrome_bg)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(14, 12))
-                            .show(ui, |ui| {
-                                let sub_w = (inner_w - 28.0).max(240.0);
-                                ui.set_width(sub_w);
-                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-
-                                // Header: AUDIO & VOICE + Refresh + Options
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(sub_w, 24.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        section_label(ui, p, "Audio & Voice");
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let adv_lbl = if app.p2p_ui.show_advanced {
-                                                    "Hide Options"
-                                                } else {
-                                                    "Options"
-                                                };
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new(adv_lbl)
-                                                                .size(11.2)
-                                                                .color(p.text_muted),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    app.p2p_ui.show_advanced =
-                                                        !app.p2p_ui.show_advanced;
-                                                }
-
-                                                if icon_button(
-                                                    ui,
-                                                    p,
-                                                    FluentIcon::Refresh,
-                                                    "Refresh",
-                                                    false,
-                                                )
-                                                .clicked()
-                                                {
-                                                    app.refresh_audio_devices();
-                                                }
-                                            },
-                                        );
-                                    },
-                                );
-
-                                // Full-width Microphone Picker Row (readable full device name!)
-                                let label_w = 104.0;
-                                let combo_w = (sub_w - label_w - 10.0).max(160.0);
-
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(sub_w, 28.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(label_w, 28.0),
-                                            Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                icon_widget(
-                                                    ui,
-                                                    FluentIcon::Microphone,
-                                                    13.5,
-                                                    p.text_muted,
-                                                );
-                                                ui.label(
-                                                    RichText::new("Microphone")
-                                                        .size(12.0)
-                                                        .color(p.text_primary),
-                                                );
-                                            },
-                                        );
-                                        let sel_in = app
-                                            .config
-                                            .p2p_call
-                                            .input_device
-                                            .clone()
-                                            .unwrap_or_else(|| "System Default Microphone".to_string());
-                                        let mut changed = false;
-                                        egui::ComboBox::from_id_salt("p2p_lobby_in")
-                                            .selected_text(truncate_end(&sel_in, 42))
-                                            .width(combo_w)
-                                            .show_ui(ui, |ui| {
-                                                if ui
-                                                    .selectable_label(
-                                                        app.config.p2p_call.input_device.is_none(),
-                                                        "System Default Microphone",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    app.config.p2p_call.input_device = None;
-                                                    changed = true;
-                                                }
-                                                for dev in &app.input_devices {
-                                                    let is_sel =
-                                                        app.config.p2p_call.input_device.as_deref()
-                                                            == Some(dev.name.as_str());
-                                                    let lbl = if dev.is_default {
-                                                        format!("{} (Default)", dev.name)
-                                                    } else {
-                                                        dev.name.clone()
-                                                    };
-                                                    if ui.selectable_label(is_sel, lbl).clicked() {
-                                                        app.config.p2p_call.input_device =
-                                                            Some(dev.name.clone());
-                                                        changed = true;
-                                                    }
-                                                }
-                                            });
-                                        if changed {
-                                            app.save_config_quiet();
-                                            if let Err(e) =
-                                                app.p2p_call.mic_test.restart_if_devices_changed(
-                                                    &app.config.p2p_call.input_device,
-                                                    &app.config.p2p_call.output_device,
-                                                    std::sync::Arc::clone(&app.p2p_call.live),
-                                                )
-                                            {
-                                                app.p2p_call.set_banner(BannerLevel::Error, e);
-                                            }
-                                        }
-                                    },
-                                );
-
-                                // Full-width Headphones / Speakers Picker Row
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(sub_w, 28.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(label_w, 28.0),
-                                            Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                icon_widget(
-                                                    ui,
-                                                    FluentIcon::Headphones,
-                                                    13.5,
-                                                    p.text_muted,
-                                                );
-                                                ui.label(
-                                                    RichText::new("Headphones")
-                                                        .size(12.0)
-                                                        .color(p.text_primary),
-                                                );
-                                            },
-                                        );
-                                        let sel_out = app
-                                            .config
-                                            .p2p_call
-                                            .output_device
-                                            .clone()
-                                            .unwrap_or_else(|| {
-                                                "System Default Speakers / Headphones".to_string()
-                                            });
-                                        let mut changed = false;
-                                        egui::ComboBox::from_id_salt("p2p_lobby_out")
-                                            .selected_text(truncate_end(&sel_out, 42))
-                                            .width(combo_w)
-                                            .show_ui(ui, |ui| {
-                                                if ui
-                                                    .selectable_label(
-                                                        app.config.p2p_call.output_device.is_none(),
-                                                        "System Default Speakers / Headphones",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    app.config.p2p_call.output_device = None;
-                                                    changed = true;
-                                                }
-                                                for dev in &app.output_devices {
-                                                    let is_sel =
-                                                        app.config.p2p_call.output_device.as_deref()
-                                                            == Some(dev.name.as_str());
-                                                    let lbl = if dev.is_default {
-                                                        format!("{} (Default)", dev.name)
-                                                    } else {
-                                                        dev.name.clone()
-                                                    };
-                                                    if ui.selectable_label(is_sel, lbl).clicked() {
-                                                        app.config.p2p_call.output_device =
-                                                            Some(dev.name.clone());
-                                                        changed = true;
-                                                    }
-                                                }
-                                            });
-                                        if changed {
-                                            app.save_config_quiet();
-                                            if let Err(e) =
-                                                app.p2p_call.mic_test.restart_if_devices_changed(
-                                                    &app.config.p2p_call.input_device,
-                                                    &app.config.p2p_call.output_device,
-                                                    std::sync::Arc::clone(&app.p2p_call.live),
-                                                )
-                                            {
-                                                app.p2p_call.set_banner(BannerLevel::Error, e);
-                                            }
-                                        }
-                                    },
-                                );
-
-                                // Input Mode (Open Mic vs Push-to-Talk + Inline Keycap) + Check Mic
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(sub_w, 30.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        let mut use_ptt = app.config.p2p_call.use_ptt;
-                                        if segmented_control(
-                                            ui,
-                                            p,
-                                            &[(false, "Open Mic"), (true, "Push-to-Talk")],
-                                            &mut use_ptt,
-                                            true,
-                                        ) {
-                                            app.config.p2p_call.use_ptt = use_ptt;
-                                            app.p2p_call
-                                                .live
-                                                .use_ptt
-                                                .store(use_ptt, Ordering::Relaxed);
-                                            app.save_config_quiet();
-                                        }
-
-                                        if app.config.p2p_call.use_ptt {
-                                            let rec = app.p2p_ui.recording_hotkey
-                                                == Some(HotkeySlot::Ptt);
-                                            let lbl = if rec {
-                                                "Press key...".to_string()
-                                            } else {
-                                                format!("[{}]", app.config.p2p_call.ptt_hotkey.label)
-                                            };
-                                            let resp = ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(lbl)
-                                                            .monospace()
-                                                            .size(11.5)
-                                                            .strong()
-                                                            .color(if rec {
-                                                                p.amber
-                                                            } else {
-                                                                p.accent
-                                                            }),
-                                                    )
-                                                    .fill(if rec {
-                                                        p.amber_soft
-                                                    } else {
-                                                        p.accent_soft
-                                                    })
-                                                    .stroke(Stroke::new(
-                                                        1.0_f32,
-                                                        if rec { p.amber } else { p.accent },
-                                                    ))
-                                                    .corner_radius(CornerRadius::same(6))
-                                                    .min_size(Vec2::new(62.0, 26.0)),
-                                                )
-                                                .on_hover_text("Click to rebind Push-to-Talk key");
-                                            if resp.clicked() {
-                                                if rec {
-                                                    app.p2p_ui.recording_hotkey = None;
-                                                } else {
-                                                    app.p2p_hotkeys.begin_recording();
-                                                    app.p2p_ui.recording_hotkey =
-                                                        Some(HotkeySlot::Ptt);
-                                                }
-                                            }
-                                        }
-
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let testing = app.p2p_call.mic_test.is_running();
-                                                if icon_button(
-                                                    ui,
-                                                    p,
-                                                    FluentIcon::Microphone,
-                                                    if testing { "Stop Check" } else { "Check Mic" },
-                                                    testing,
-                                                )
-                                                .clicked()
-                                                {
-                                                    if testing {
-                                                        app.p2p_call.mic_test.stop();
-                                                    } else {
-                                                        app.p2p_call
-                                                            .live
-                                                            .sync_from_config(&app.config.p2p_call);
-                                                        if let Err(e) = app.p2p_call.mic_test.start(
-                                                            app.config.p2p_call.input_device.clone(),
-                                                            app.config
-                                                                .p2p_call
-                                                                .output_device
-                                                                .clone(),
-                                                            std::sync::Arc::clone(&app.p2p_call.live),
-                                                        ) {
-                                                            app.p2p_call
-                                                                .set_banner(BannerLevel::Error, e);
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    },
-                                );
-
-                                // Live Mic Check Bar when testing
-                                if app.p2p_call.mic_test.is_running() {
-                                    ui.horizontal(|ui| {
-                                        let mut hear = app.p2p_call.mic_test.loopback();
-                                        if ui.checkbox(&mut hear, "Hear myself").changed() {
-                                            app.p2p_call.mic_test.set_loopback(hear);
-                                        }
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let speaking = app
-                                                    .p2p_call
-                                                    .live
-                                                    .local_speaking
-                                                    .load(Ordering::Relaxed);
-                                                ui.label(
-                                                    RichText::new(if speaking {
-                                                        "Voice detected"
-                                                    } else {
-                                                        "Speak to test..."
-                                                    })
-                                                    .size(11.0)
-                                                    .color(if speaking {
-                                                        p.emerald
-                                                    } else {
-                                                        p.text_muted
-                                                    }),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    render_vad_sensitivity_bar(app, ui, p, true);
+                    // 5. Room Secret Code
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, 18.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Room Secret Code")
+                                    .size(11.8)
+                                    .color(p.text_muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Generate").size(11.3).color(p.accent),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    *app.p2p_ui.passphrase = generate_passphrase();
                                 }
+                            });
+                        },
+                    );
 
-                                // Collapsible Advanced Options (Port & Codec)
-                                if app.p2p_ui.show_advanced {
-                                    card_divider(ui, p);
+                    ui.horizontal(|ui| {
+                        let eye_w = 34.0;
+                        let gap = 8.0;
+                        let field_w = (inner_w - eye_w - gap).max(160.0);
+                        ui.spacing_mut().item_spacing.x = gap;
+
+                        ui.add_sized(
+                            Vec2::new(field_w, 32.0),
+                            egui::TextEdit::singleline(&mut *app.p2p_ui.passphrase)
+                                .password(!app.p2p_ui.show_passphrase)
+                                .hint_text("Both friends type the same secret code..."),
+                        );
+                        let eye = if app.p2p_ui.show_passphrase {
+                            FluentIcon::EyeOff
+                        } else {
+                            FluentIcon::Eye
+                        };
+                        let (er, eresp) =
+                            ui.allocate_exact_size(Vec2::new(eye_w, 32.0), Sense::click());
+                        if ui.is_rect_visible(er) {
+                            ui.painter().rect(
+                                er,
+                                CornerRadius::same(7),
+                                if eresp.hovered() {
+                                    p.hover_bg
+                                } else {
+                                    p.surface_bg
+                                },
+                                Stroke::new(1.0_f32, p.border),
+                                StrokeKind::Inside,
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(er.center(), Vec2::splat(15.0)),
+                                eye,
+                                p.text_muted,
+                            );
+                        }
+                        if eresp.on_hover_text("Show or hide code").clicked() {
+                            app.p2p_ui.show_passphrase = !app.p2p_ui.show_passphrase;
+                        }
+                    });
+
+                    // Host quick-share strip
+                    if app.config.p2p_call.role == P2pCallRole::Host {
+                        ui.horizontal_wrapped(|ui| {
+                            let port = app.config.p2p_call.port;
+                            let best_host = ts_ip.as_deref().unwrap_or(lan_ip.as_str());
+
+                            if icon_button(ui, p, FluentIcon::Copy, "Copy Invite Link", false)
+                                .clicked()
+                            {
+                                let link = build_invite_link(best_host, port);
+                                ui.ctx().copy_text(link);
+                                app.p2p_ui.set_copied("Invite copied!");
+                            }
+
+                            if quick_chip(ui, p, p.accent, &format!("LAN {lan_ip}")) {
+                                ui.ctx().copy_text(format!("{lan_ip}:{port}"));
+                                app.p2p_ui.set_copied("LAN IP copied!");
+                            }
+                            if let Some(ref ts4) = ts_ip {
+                                if quick_chip(ui, p, p.emerald, &format!("Tailscale {ts4}")) {
+                                    ui.ctx().copy_text(format!("{ts4}:{port}"));
+                                    app.p2p_ui.set_copied("Tailscale IP copied!");
+                                }
+                            }
+                            if let Some(v6) = v6_ip {
+                                if quick_chip(ui, p, p.emerald, "Copy IPv6") {
+                                    ui.ctx().copy_text(format!("[{v6}]:{port}"));
+                                    app.p2p_ui.set_copied("IPv6 copied!");
+                                }
+                            }
+                            if let Some(msg) = app.p2p_ui.copied_message() {
+                                ui.label(RichText::new(msg).size(11.3).strong().color(p.emerald));
+                            }
+                        });
+                    }
+
+                    // 6. Clean Recessed Voice & Audio Setup Sub-Card (Full-Width Readable Pickers!)
+                    ui.add_space(2.0);
+                    Frame::new()
+                        .fill(p.chrome_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            let sub_w = (inner_w - 28.0).max(240.0);
+                            ui.set_width(sub_w);
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+
+                            // Header: AUDIO & VOICE + Refresh + Options
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(sub_w, 24.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    section_label(ui, p, "Audio & Voice");
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let adv_lbl = if app.p2p_ui.show_advanced {
+                                            "Hide Options"
+                                        } else {
+                                            "Options"
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(adv_lbl)
+                                                        .size(11.2)
+                                                        .color(p.text_muted),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.p2p_ui.show_advanced = !app.p2p_ui.show_advanced;
+                                        }
+
+                                        if icon_button(ui, p, FluentIcon::Refresh, "Refresh", false)
+                                            .clicked()
+                                        {
+                                            app.refresh_audio_devices();
+                                        }
+                                    });
+                                },
+                            );
+
+                            // Full-width Microphone Picker Row (readable full device name!)
+                            let label_w = 104.0;
+                            let combo_w = (sub_w - label_w - 10.0).max(160.0);
+
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(sub_w, 28.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
                                     ui.allocate_ui_with_layout(
-                                        Vec2::new(sub_w, 28.0),
+                                        Vec2::new(label_w, 28.0),
                                         Layout::left_to_right(Align::Center),
                                         |ui| {
+                                            icon_widget(
+                                                ui,
+                                                FluentIcon::Microphone,
+                                                13.5,
+                                                p.text_muted,
+                                            );
                                             ui.label(
-                                                RichText::new("Port")
-                                                    .size(11.5)
-                                                    .color(p.text_muted),
-                                            );
-                                            let port_resp = ui.add_sized(
-                                                Vec2::new(66.0, 26.0),
-                                                egui::TextEdit::singleline(
-                                                    &mut app.p2p_ui.port_input,
-                                                ),
-                                            );
-                                            if port_resp.changed() {
-                                                if let Ok(pnum) =
-                                                    app.p2p_ui.port_input.trim().parse::<u16>()
-                                                {
-                                                    if pnum >= 1024 {
-                                                        app.config.p2p_call.port = pnum;
-                                                        app.save_config_quiet();
-                                                    }
-                                                }
-                                            }
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    let mut codec = if app.config.p2p_call.use_opus
-                                                    {
-                                                        CodecMode::Opus
-                                                    } else {
-                                                        CodecMode::Pcm16
-                                                    };
-                                                    if segmented_control(
-                                                        ui,
-                                                        p,
-                                                        &[
-                                                            (CodecMode::Opus, "Opus"),
-                                                            (CodecMode::Pcm16, "PCM"),
-                                                        ],
-                                                        &mut codec,
-                                                        true,
-                                                    ) {
-                                                        app.config.p2p_call.use_opus =
-                                                            codec == CodecMode::Opus;
-                                                        app.save_config_quiet();
-                                                    }
-                                                },
+                                                RichText::new("Microphone")
+                                                    .size(12.0)
+                                                    .color(p.text_primary),
                                             );
                                         },
                                     );
-                                }
-                            });
+                                    let sel_in =
+                                        app.config.p2p_call.input_device.clone().unwrap_or_else(
+                                            || "System Default Microphone".to_string(),
+                                        );
+                                    let mut changed = false;
+                                    egui::ComboBox::from_id_salt("p2p_lobby_in")
+                                        .selected_text(truncate_end(&sel_in, 42))
+                                        .width(combo_w)
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    app.config.p2p_call.input_device.is_none(),
+                                                    "System Default Microphone",
+                                                )
+                                                .clicked()
+                                            {
+                                                app.config.p2p_call.input_device = None;
+                                                changed = true;
+                                            }
+                                            for dev in &app.input_devices {
+                                                let is_sel =
+                                                    app.config.p2p_call.input_device.as_deref()
+                                                        == Some(dev.name.as_str());
+                                                let lbl = if dev.is_default {
+                                                    format!("{} (Default)", dev.name)
+                                                } else {
+                                                    dev.name.clone()
+                                                };
+                                                if ui.selectable_label(is_sel, lbl).clicked() {
+                                                    app.config.p2p_call.input_device =
+                                                        Some(dev.name.clone());
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    if changed {
+                                        app.save_config_quiet();
+                                        if let Err(e) =
+                                            app.p2p_call.mic_test.restart_if_devices_changed(
+                                                &app.config.p2p_call.input_device,
+                                                &app.config.p2p_call.output_device,
+                                                std::sync::Arc::clone(&app.p2p_call.live),
+                                            )
+                                        {
+                                            app.p2p_call.set_banner(BannerLevel::Error, e);
+                                        }
+                                    }
+                                },
+                            );
 
-                        ui.add_space(4.0);
+                            // Full-width Headphones / Speakers Picker Row
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(sub_w, 28.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(label_w, 28.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            icon_widget(
+                                                ui,
+                                                FluentIcon::Headphones,
+                                                13.5,
+                                                p.text_muted,
+                                            );
+                                            ui.label(
+                                                RichText::new("Headphones")
+                                                    .size(12.0)
+                                                    .color(p.text_primary),
+                                            );
+                                        },
+                                    );
+                                    let sel_out =
+                                        app.config.p2p_call.output_device.clone().unwrap_or_else(
+                                            || "System Default Speakers / Headphones".to_string(),
+                                        );
+                                    let mut changed = false;
+                                    egui::ComboBox::from_id_salt("p2p_lobby_out")
+                                        .selected_text(truncate_end(&sel_out, 42))
+                                        .width(combo_w)
+                                        .show_ui(ui, |ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    app.config.p2p_call.output_device.is_none(),
+                                                    "System Default Speakers / Headphones",
+                                                )
+                                                .clicked()
+                                            {
+                                                app.config.p2p_call.output_device = None;
+                                                changed = true;
+                                            }
+                                            for dev in &app.output_devices {
+                                                let is_sel =
+                                                    app.config.p2p_call.output_device.as_deref()
+                                                        == Some(dev.name.as_str());
+                                                let lbl = if dev.is_default {
+                                                    format!("{} (Default)", dev.name)
+                                                } else {
+                                                    dev.name.clone()
+                                                };
+                                                if ui.selectable_label(is_sel, lbl).clicked() {
+                                                    app.config.p2p_call.output_device =
+                                                        Some(dev.name.clone());
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    if changed {
+                                        app.save_config_quiet();
+                                        if let Err(e) =
+                                            app.p2p_call.mic_test.restart_if_devices_changed(
+                                                &app.config.p2p_call.input_device,
+                                                &app.config.p2p_call.output_device,
+                                                std::sync::Arc::clone(&app.p2p_call.live),
+                                            )
+                                        {
+                                            app.p2p_call.set_banner(BannerLevel::Error, e);
+                                        }
+                                    }
+                                },
+                            );
 
-                        // 7. Big Primary Start / Join Call CTA Button
-                        let cta_label = match app.config.p2p_call.role {
-                            P2pCallRole::Host => "Start Call",
-                            P2pCallRole::Join => "Join Call",
+                            // Input Mode (Open Mic vs Push-to-Talk + Inline Keycap) + Check Mic
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(sub_w, 30.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let mut use_ptt = app.config.p2p_call.use_ptt;
+                                    if segmented_control(
+                                        ui,
+                                        p,
+                                        &[(false, "Open Mic"), (true, "Push-to-Talk")],
+                                        &mut use_ptt,
+                                        true,
+                                    ) {
+                                        app.config.p2p_call.use_ptt = use_ptt;
+                                        app.p2p_call.live.use_ptt.store(use_ptt, Ordering::Relaxed);
+                                        app.save_config_quiet();
+                                    }
+
+                                    if app.config.p2p_call.use_ptt {
+                                        let rec =
+                                            app.p2p_ui.recording_hotkey == Some(HotkeySlot::Ptt);
+                                        let lbl = if rec {
+                                            "Press key...".to_string()
+                                        } else {
+                                            format!("[{}]", app.config.p2p_call.ptt_hotkey.label)
+                                        };
+                                        let resp = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(lbl)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(if rec {
+                                                            p.amber
+                                                        } else {
+                                                            p.accent
+                                                        }),
+                                                )
+                                                .fill(if rec {
+                                                    p.amber_soft
+                                                } else {
+                                                    p.accent_soft
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    if rec { p.amber } else { p.accent },
+                                                ))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .min_size(Vec2::new(62.0, 26.0)),
+                                            )
+                                            .on_hover_text("Click to rebind Push-to-Talk key");
+                                        if resp.clicked() {
+                                            if rec {
+                                                app.p2p_ui.recording_hotkey = None;
+                                            } else {
+                                                app.p2p_hotkeys.begin_recording();
+                                                app.p2p_ui.recording_hotkey = Some(HotkeySlot::Ptt);
+                                            }
+                                        }
+                                    }
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let testing = app.p2p_call.mic_test.is_running();
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            FluentIcon::Microphone,
+                                            if testing { "Stop Check" } else { "Check Mic" },
+                                            testing,
+                                        )
+                                        .clicked()
+                                        {
+                                            if testing {
+                                                app.p2p_call.mic_test.stop();
+                                            } else {
+                                                app.p2p_call
+                                                    .live
+                                                    .sync_from_config(&app.config.p2p_call);
+                                                if let Err(e) = app.p2p_call.mic_test.start(
+                                                    app.config.p2p_call.input_device.clone(),
+                                                    app.config.p2p_call.output_device.clone(),
+                                                    std::sync::Arc::clone(&app.p2p_call.live),
+                                                ) {
+                                                    app.p2p_call.set_banner(BannerLevel::Error, e);
+                                                }
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+
+                            // Live Mic Check Bar when testing
+                            if app.p2p_call.mic_test.is_running() {
+                                ui.horizontal(|ui| {
+                                    let mut hear = app.p2p_call.mic_test.loopback();
+                                    if ui.checkbox(&mut hear, "Hear myself").changed() {
+                                        app.p2p_call.mic_test.set_loopback(hear);
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let speaking = app
+                                            .p2p_call
+                                            .live
+                                            .local_speaking
+                                            .load(Ordering::Relaxed);
+                                        ui.label(
+                                            RichText::new(if speaking {
+                                                "Voice detected"
+                                            } else {
+                                                "Speak to test..."
+                                            })
+                                            .size(11.0)
+                                            .color(if speaking { p.emerald } else { p.text_muted }),
+                                        );
+                                    });
+                                });
+                                render_vad_sensitivity_bar(app, ui, p, true);
+                            }
+
+                            // Collapsible Advanced Options (Port & Codec)
+                            if app.p2p_ui.show_advanced {
+                                card_divider(ui, p);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(sub_w, 28.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("Port").size(11.5).color(p.text_muted),
+                                        );
+                                        let port_resp = ui.add_sized(
+                                            Vec2::new(66.0, 26.0),
+                                            egui::TextEdit::singleline(&mut app.p2p_ui.port_input),
+                                        );
+                                        if port_resp.changed() {
+                                            if let Ok(pnum) =
+                                                app.p2p_ui.port_input.trim().parse::<u16>()
+                                            {
+                                                if pnum >= 1024 {
+                                                    app.config.p2p_call.port = pnum;
+                                                    app.save_config_quiet();
+                                                }
+                                            }
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let mut codec = if app.config.p2p_call.use_opus {
+                                                    CodecMode::Opus
+                                                } else {
+                                                    CodecMode::Pcm16
+                                                };
+                                                if segmented_control(
+                                                    ui,
+                                                    p,
+                                                    &[
+                                                        (CodecMode::Opus, "Opus"),
+                                                        (CodecMode::Pcm16, "PCM"),
+                                                    ],
+                                                    &mut codec,
+                                                    true,
+                                                ) {
+                                                    app.config.p2p_call.use_opus =
+                                                        codec == CodecMode::Opus;
+                                                    app.save_config_quiet();
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                        });
+
+                    ui.add_space(4.0);
+
+                    // 7. Big Primary Start / Join Call CTA Button
+                    let cta_label = match app.config.p2p_call.role {
+                        P2pCallRole::Host => "Start Call",
+                        P2pCallRole::Join => "Join Call",
+                    };
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(inner_w, 44.0), Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let fill = if resp.hovered() {
+                            p.emerald.gamma_multiply(0.90)
+                        } else {
+                            p.emerald
                         };
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(inner_w, 44.0), Sense::click());
-                        if ui.is_rect_visible(rect) {
-                            let fill = if resp.hovered() {
-                                p.emerald.gamma_multiply(0.90)
-                            } else {
-                                p.emerald
-                            };
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(10), fill);
+                        ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
 
-                            let galley = ui.painter().layout_no_wrap(
-                                cta_label.to_string(),
-                                FontId::proportional(14.5),
-                                Color32::WHITE,
-                            );
-                            let icon_s = 15.5;
-                            let total_w = icon_s + 8.0 + galley.size().x;
-                            let sx = rect.center().x - total_w * 0.5;
-                            let ir = Rect::from_center_size(
-                                pos2(sx + icon_s * 0.5, rect.center().y),
-                                Vec2::splat(icon_s),
-                            );
-                            paint_icon(ui.painter(), ir, FluentIcon::Phone, Color32::WHITE);
-                            ui.painter().galley(
-                                pos2(ir.right() + 8.0, rect.center().y - galley.size().y * 0.5),
-                                galley,
-                                Color32::WHITE,
-                            );
-                        }
-                        if resp.clicked() {
-                            app.save_config_quiet();
-                            app.p2p_call.start_call(
-                                app.config.p2p_call.clone(),
-                                app.p2p_ui.passphrase.as_str().to_string(),
-                            );
-                        }
-                    });
-            },
-        );
+                        let galley = ui.painter().layout_no_wrap(
+                            cta_label.to_string(),
+                            FontId::proportional(14.5),
+                            Color32::WHITE,
+                        );
+                        let icon_s = 15.5;
+                        let total_w = icon_s + 8.0 + galley.size().x;
+                        let sx = rect.center().x - total_w * 0.5;
+                        let ir = Rect::from_center_size(
+                            pos2(sx + icon_s * 0.5, rect.center().y),
+                            Vec2::splat(icon_s),
+                        );
+                        paint_icon(ui.painter(), ir, FluentIcon::Phone, Color32::WHITE);
+                        ui.painter().galley(
+                            pos2(ir.right() + 8.0, rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            Color32::WHITE,
+                        );
+                    }
+                    if resp.clicked() {
+                        app.save_config_quiet();
+                        app.p2p_call.start_call(
+                            app.config.p2p_call.clone(),
+                            app.p2p_ui.passphrase.as_str().to_string(),
+                        );
+                    }
+                });
+        });
     });
 }
 
@@ -1018,11 +918,7 @@ fn render_discord_top_header(
         .unwrap_or_else(|| lan_ip.clone());
 
     match state {
-        P2pCallState::InCall {
-            fingerprint,
-            room_hash,
-            ..
-        } => {
+        P2pCallState::InCall { fingerprint, .. } => {
             let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().circle_filled(dot_r.center(), 4.0, p.emerald);
 
@@ -1059,7 +955,7 @@ fn render_discord_top_header(
                 })
                 .response;
             lock_resp.on_hover_text(format!(
-                "End-to-end encrypted (ChaCha20-Poly1305)\nRoom #{room_hash} • Key {fingerprint}"
+                "End-to-end encrypted (ChaCha20-Poly1305)\nSession Key {fingerprint}"
             ));
         }
         P2pCallState::WaitingForPeer { .. } => {
@@ -1091,11 +987,7 @@ fn render_discord_top_header(
             .on_hover_text("Copy invite link to share with a friend")
             .clicked()
         {
-            let link = build_invite_link(
-                &best_host,
-                app.config.p2p_call.port,
-                app.p2p_ui.passphrase.as_str(),
-            );
+            let link = build_invite_link(&best_host, app.config.p2p_call.port);
             ui.ctx().copy_text(link);
             app.p2p_ui.set_copied("Invite copied!");
         }
@@ -1516,11 +1408,7 @@ fn render_waiting_tile(
                     )
                     .clicked()
                 {
-                    let link = build_invite_link(
-                        &best_host,
-                        app.config.p2p_call.port,
-                        app.p2p_ui.passphrase.as_str(),
-                    );
+                    let link = build_invite_link(&best_host, app.config.p2p_call.port);
                     ui.ctx().copy_text(link);
                     app.p2p_ui.set_copied("Invite copied!");
                 }
@@ -2877,7 +2765,6 @@ fn apply_parsed_invite(app: &mut VoiceLinkApp, raw: &str) {
                 app.config.p2p_call.port = port;
                 app.p2p_ui.port_input = port.to_string();
             }
-            app.p2p_ui.expected_room_hash = parsed.room_hash;
             app.save_config_quiet();
             app.p2p_call.clear_banner();
         }
@@ -2906,7 +2793,7 @@ fn read_clipboard_text() -> Option<String> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, OpenClipboard,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_UNICODETEXT: u32 = 13;
 
@@ -2919,12 +2806,16 @@ fn read_clipboard_text() -> Option<String> {
             if handle.is_null() {
                 return None;
             }
+            let max_u16 = (GlobalSize(handle as _) / 2).min(4096);
+            if max_u16 == 0 {
+                return None;
+            }
             let ptr = GlobalLock(handle as _) as *const u16;
             if ptr.is_null() {
                 return None;
             }
             let mut len = 0usize;
-            while len < 4096 && *ptr.add(len) != 0 {
+            while len < max_u16 && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);
@@ -2937,7 +2828,29 @@ fn read_clipboard_text() -> Option<String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn read_clipboard_text() -> Option<String> {
+    let out = std::process::Command::new("pbpaste").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn read_clipboard_text() -> Option<String> {
+    for (cmd, args) in [
+        ("wl-paste", &["--no-newline"][..]),
+        ("xclip", &["-o", "-selection", "clipboard"][..]),
+        ("xsel", &["-ob"][..]),
+    ] {
+        if let Ok(out) = std::process::Command::new(cmd).args(args).output() {
+            if out.status.success() {
+                if let Ok(text) = String::from_utf8(out.stdout) {
+                    return Some(text);
+                }
+            }
+        }
+    }
     None
 }

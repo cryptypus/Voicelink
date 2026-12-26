@@ -142,7 +142,7 @@ cargo run --release --locked
 | Zero-allocation `cpal` + lock-free `ringbuf` pipeline (`48 kHz`, `128–512 smp`) | Dedicated top-level **P2P Call** tab (`UDP 48001`) with Discord-style stage |
 | Pure-Rust **Opus** or uncompressed `PCM16` with Packet-Loss Concealment | Full-duplex encrypted audio with invite links (`voicelink://...`) |
 | Full Studio DSP: HPF, Noise Gate, 3-Band EQ, Compressor & `tanh` Limiter | Zero-drop live mic/headphone hot-swap & unplugged headset fallback |
-| One-click **Simple Mode** + 6-tab **Studio Mode** & System Tray | Mute, Deafen, per-peer volume (`0–200%`), Open Mic VAD & global PTT (`Mouse4/5`) |
+| One-click **Simple Mode** + 6-tab **Studio Mode** & System Tray | Mute, Deafen, per-peer volume (`0–200%`), Open Mic VAD & PTT (global `Mouse4/5` on Windows; in-window on macOS/Linux) |
 | Tailscale peer chips (1280B MTU guard), IPv6 dual-stack, mDNS, UPnP & STUN | Speaking rings, ping/signal bars, live voice clarity toggles & call chimes |
 
 ---

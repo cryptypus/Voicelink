@@ -66,7 +66,10 @@ impl LanDiscovery {
             return;
         }
         self.stop_browsing();
-        self.stop_browse.store(false, Ordering::Relaxed);
+        // Allocate a fresh stop token so any previously exiting browse thread
+        // permanently sees `true` on its own token and cannot leak.
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop_browse = Arc::clone(&stop);
 
         let Some(ref daemon) = self.daemon else {
             return;
@@ -78,7 +81,6 @@ impl LanDiscovery {
         };
 
         let peers = Arc::clone(&self.peers);
-        let stop = Arc::clone(&self.stop_browse);
 
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {

@@ -1,4 +1,4 @@
-use crate::audio::{start_client_playback, start_host_capture};
+use crate::audio::{start_client_playback, start_host_capture, start_host_monitor_playback};
 use crate::config::{AppConfig, AppMode, CodecMode, IpPreference};
 use crate::crypto::{
     handshake, AuthRateLimiter, AuthRejectReason, HandshakeAudioConfig, PacketType, ReplayCheck,
@@ -323,7 +323,7 @@ fn push_log(logs: &Arc<Mutex<VecDeque<LogEntry>>>, level: BannerLevel, message: 
 
 /// Unmap IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to canonical `IpAddr::V4`
 /// for clean UI display and consistent per-IP rate limiting.
-fn normalize_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -337,7 +337,7 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
 }
 
 /// Format peer address cleanly (unmapping `::ffff:` dual-stack addresses).
-fn format_peer(addr: SocketAddr) -> String {
+pub(crate) fn format_peer(addr: SocketAddr) -> String {
     match normalize_ip(addr.ip()) {
         IpAddr::V4(v4) => format!("{v4}:{}", addr.port()),
         IpAddr::V6(v6) => format!("[{v6}]:{}", addr.port()),
@@ -345,7 +345,7 @@ fn format_peer(addr: SocketAddr) -> String {
 }
 
 /// Adapt a destination `SocketAddr` for a dual-stack IPv6 (`IPV6_V6ONLY = false`) or IPv4 socket.
-fn adapt_target_for_socket(addr: SocketAddr, socket_is_v6: bool) -> Option<SocketAddr> {
+pub(crate) fn adapt_target_for_socket(addr: SocketAddr, socket_is_v6: bool) -> Option<SocketAddr> {
     if socket_is_v6 {
         match addr {
             SocketAddr::V6(v6) => Some(SocketAddr::V6(v6)),
@@ -371,13 +371,18 @@ fn adapt_target_for_socket(addr: SocketAddr, socket_is_v6: bool) -> Option<Socke
 /// and dual-stack IPv6 + IPv4 support (`IPV6_V6ONLY = false` when in AutoDualStack mode).
 ///
 /// Returns `(UdpSocket, is_v6_socket, is_dual_stack)`.
-fn create_low_latency_udp_socket(
+pub(crate) fn create_low_latency_udp_socket(
     port: u16,
     pref: IpPreference,
 ) -> Result<(UdpSocket, bool, bool), String> {
     let try_v6 = |only_v6: bool| -> Result<(UdpSocket, bool, bool), std::io::Error> {
         let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        let _ = sock.set_reuse_address(true);
+        // On Windows, SO_REUSEADDR permits silent dual-binding / UDP port hijacking;
+        // only enable it on POSIX platforms.
+        #[cfg(not(windows))]
+        {
+            let _ = sock.set_reuse_address(true);
+        }
         // Disable IPV6_V6ONLY for dual-stack mode so a single UDP socket handles both IPv6 and IPv4
         sock.set_only_v6(only_v6)?;
         let _ = sock.set_send_buffer_size(64 * 1024);
@@ -404,7 +409,10 @@ fn create_low_latency_udp_socket(
 
     let try_v4 = || -> Result<(UdpSocket, bool, bool), std::io::Error> {
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        let _ = sock.set_reuse_address(true);
+        #[cfg(not(windows))]
+        {
+            let _ = sock.set_reuse_address(true);
+        }
         let _ = sock.set_send_buffer_size(64 * 1024);
         let _ = sock.set_recv_buffer_size(128 * 1024);
 
@@ -791,6 +799,26 @@ fn run_host_session(
         return;
     }
 
+    // Derive a unique per-session subkey bound to this handshake transcript
+    let stream_key = match session_key.derive_session_subkey(
+        &host_nonce,
+        &challenge.server_challenge,
+        &challenge.nonce_prefix,
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            emit_banner(
+                &banner,
+                &logs,
+                BannerLevel::Error,
+                format!("Session key derivation failed: {e}"),
+            );
+            set_state(&state, ConnectionState::Disconnected);
+            return;
+        }
+    };
+    let cipher = SessionCipher::new(stream_key, challenge.nonce_prefix);
+
     // 4. Open Host Microphone Capture Stream
     let (capture_handle, mut audio_cons) = match start_host_capture(
         cfg.input_device.as_deref(),
@@ -801,6 +829,12 @@ fn run_host_session(
     ) {
         Ok(pair) => pair,
         Err(e) => {
+            // Notify peer cleanly so Client doesn't stall for 8s waiting for audio
+            if let Ok(disc) = cipher.encrypt_control(PacketType::Disconnect, 1, b"NO_MIC") {
+                for _ in 0..2 {
+                    let _ = socket.send_to(&disc, target_addr);
+                }
+            }
             emit_banner(&banner, &logs, BannerLevel::Error, e.to_string());
             set_state(&state, ConnectionState::Disconnected);
             return;
@@ -834,7 +868,6 @@ fn run_host_session(
         CodecMode::Pcm16
     };
 
-    let cipher = SessionCipher::new(session_key, challenge.nonce_prefix);
     let fingerprint = cipher.fingerprint().to_string();
 
     set_state(
@@ -867,11 +900,19 @@ fn run_host_session(
 
     let mut seq: u64 = 1;
     let mut ctrl_seq: u64 = 1;
+    let mut last_pong_rx_seq: u64 = 0;
+    let mut pending_pings: [(u64, u64); 4] = [(0, 0); 4];
+    let mut pending_ping_idx: usize = 0;
     let session_start = Instant::now();
     let mut last_ping = Instant::now() - Duration::from_secs(1);
     let mut last_pong = Instant::now();
     let mut last_rate_tick = Instant::now();
     let mut bytes_since_tick: u64 = 0;
+
+    // Optional real-time local headphone monitor stream (never routes to virtual cables)
+    let mut monitor_stream: Option<(crate::audio::AudioPlaybackHandle, ringbuf::HeapProd<f32>)> =
+        None;
+    let mut monitor_init_failed = false;
 
     while !stop.load(Ordering::Relaxed) {
         if capture_handle.device_disconnected.load(Ordering::Relaxed) {
@@ -887,15 +928,65 @@ fn run_host_session(
             break;
         }
 
-        // Drain incoming control packets (Pong / Disconnect)
+        // Sync local headphone monitor stream with live toggle
+        let want_monitor = dsp_state.monitor_enabled.load(Ordering::Relaxed);
+        if want_monitor {
+            if monitor_stream
+                .as_ref()
+                .is_some_and(|(h, _)| h.device_disconnected.load(Ordering::Relaxed))
+            {
+                monitor_stream = None;
+            }
+            if monitor_stream.is_none() && !monitor_init_failed {
+                match start_host_monitor_playback(cfg.sample_rate, channels as usize, frame_samples)
+                {
+                    Ok(pair) => {
+                        push_log(
+                            &logs,
+                            BannerLevel::Info,
+                            format!(
+                                "Local headphone monitor active on '{}'.",
+                                pair.0.device_name
+                            ),
+                        );
+                        monitor_stream = Some(pair);
+                    }
+                    Err(e) => {
+                        monitor_init_failed = true;
+                        push_log(
+                            &logs,
+                            BannerLevel::Warning,
+                            format!("Local headphone monitor unavailable: {e}"),
+                        );
+                    }
+                }
+            }
+        } else {
+            if monitor_stream.is_some() {
+                monitor_stream = None;
+            }
+            monitor_init_failed = false;
+        }
+
+        // Drain incoming control packets (Pong / Disconnect) with replay protection
         while let Ok((len, from)) = socket.recv_from(&mut recv_buf) {
             if from != target_addr {
                 continue;
             }
-            if let Ok((pkt_type, _seq, pt)) = cipher.decrypt_control(&recv_buf[..len]) {
+            if let Ok((pkt_type, pseq, pt)) = cipher.decrypt_control(&recv_buf[..len]) {
                 match pkt_type {
                     PacketType::Pong if pt.len() >= 8 => {
+                        if pseq <= last_pong_rx_seq {
+                            continue;
+                        }
                         let sent_us = u64::from_le_bytes(pt[0..8].try_into().unwrap());
+                        if !pending_pings
+                            .iter()
+                            .any(|&(s, ts)| s == pseq && ts == sent_us)
+                        {
+                            continue;
+                        }
+                        last_pong_rx_seq = pseq;
                         let now_us = session_start.elapsed().as_micros() as u64;
                         let rtt = now_us.saturating_sub(sent_us);
                         telemetry.rtt_us.store(rtt, Ordering::Relaxed);
@@ -931,6 +1022,8 @@ fn run_host_session(
                 cipher.encrypt_control(PacketType::Ping, ctrl_seq, &now_us.to_le_bytes())
             {
                 let _ = socket.send_to(&ping_pkt, target_addr);
+                pending_pings[pending_ping_idx] = (ctrl_seq, now_us);
+                pending_ping_idx = (pending_ping_idx + 1) % pending_pings.len();
                 ctrl_seq = ctrl_seq.saturating_add(1);
             }
             last_ping = Instant::now();
@@ -958,6 +1051,16 @@ fn run_host_session(
             let popped = audio_cons.pop_slice(&mut frame_f32);
             if popped < samples_per_packet {
                 continue;
+            }
+
+            if let Some((ref mon_h, ref mut mon_prod)) = monitor_stream {
+                if mon_prod.occupied_len() > samples_per_packet * 6 {
+                    mon_h
+                        .jitter
+                        .skip_samples
+                        .fetch_add(samples_per_packet * 3, Ordering::Relaxed);
+                }
+                let _ = mon_prod.push_slice(&frame_f32);
             }
 
             let payload_len = if let Some(ref mut enc) = opus_enc {
@@ -1005,6 +1108,7 @@ fn run_host_session(
         }
     }
 
+    drop(monitor_stream);
     drop(cipher);
     drop(capture_handle);
     dsp_state.reset_meters();
@@ -1051,8 +1155,8 @@ fn run_client_session(
             detail: "Preparing Argon2id session key...".to_string(),
         },
     );
-    let session_salt = handshake::random_bytes_16();
-    let listen_key = match SessionKey::derive(password.as_str(), &session_salt) {
+    let mut session_salt = handshake::random_bytes_16();
+    let mut listen_key = match SessionKey::derive(password.as_str(), &session_salt) {
         Ok(k) => k,
         Err(e) => {
             emit_banner(
@@ -1066,8 +1170,10 @@ fn run_client_session(
         }
     };
 
+    const MAX_PENDING_HANDSHAKES: usize = 256;
     let mut rate_limiter = AuthRateLimiter::default();
     let mut pending: HashMap<SocketAddr, PendingChallenge> = HashMap::new();
+    let mut last_pending_prune = Instant::now();
     let mut recv_buf = [0u8; 4096];
 
     let stack_desc = if is_dual_stack {
@@ -1097,8 +1203,12 @@ fn run_client_session(
     );
 
     while !stop.load(Ordering::Relaxed) {
-        let Ok((len, src)) = socket.recv_from(&mut recv_buf) else {
+        if last_pending_prune.elapsed() >= Duration::from_secs(1) {
             pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(10));
+            last_pending_prune = Instant::now();
+        }
+
+        let Ok((len, src)) = socket.recv_from(&mut recv_buf) else {
             continue;
         };
 
@@ -1120,6 +1230,14 @@ fn run_client_session(
                         handshake::build_auth_reject(&host_nonce, AuthRejectReason::RateLimited);
                     let _ = socket.send_to(&rej, src);
                     continue;
+                }
+
+                // Bound pending handshake table against spoofed-IP UDP Hello floods
+                if !pending.contains_key(&src) && pending.len() >= MAX_PENDING_HANDSHAKES {
+                    pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(10));
+                    if pending.len() >= MAX_PENDING_HANDSHAKES {
+                        continue;
+                    }
                 }
 
                 let entry = pending.entry(src).or_insert_with(|| PendingChallenge {
@@ -1171,29 +1289,53 @@ fn run_client_session(
                         let server_challenge = pend.server_challenge;
                         pending.remove(&src);
 
-                        if let Ok(ok_pkt) = handshake::build_auth_ok(
+                        let ok_pkt = handshake::build_auth_ok(
                             &listen_key,
                             &host_nonce,
                             &server_challenge,
                             &nonce_prefix,
-                        ) {
+                        )
+                        .ok();
+                        if let Some(ref ok_bytes) = ok_pkt {
                             for _ in 0..2 {
-                                let _ = socket.send_to(&ok_pkt, src);
+                                let _ = socket.send_to(ok_bytes, src);
                             }
                         }
 
-                        let Ok(stream_key) = SessionKey::derive(password.as_str(), &session_salt)
-                        else {
+                        // Derive a unique per-session 256-bit subkey instantaneously (no redundant Argon2id)
+                        let Ok(stream_key) = listen_key.derive_session_subkey(
+                            &host_nonce,
+                            &server_challenge,
+                            &nonce_prefix,
+                        ) else {
                             continue;
                         };
                         let cipher = SessionCipher::new(stream_key, nonce_prefix);
 
                         run_client_active_stream(
-                            &socket, src, &cfg, audio_cfg, cipher, &stop, &state, &banner, &logs,
-                            &telemetry, &dsp_state,
+                            &socket,
+                            src,
+                            &cfg,
+                            audio_cfg,
+                            cipher,
+                            ok_pkt.as_deref(),
+                            &stop,
+                            &state,
+                            &banner,
+                            &logs,
+                            &telemetry,
+                            &dsp_state,
                         );
 
                         if !stop.load(Ordering::Relaxed) {
+                            // Rotate per-session salt for the next incoming connection
+                            let next_salt = handshake::random_bytes_16();
+                            if let Ok(next_key) = SessionKey::derive(password.as_str(), &next_salt)
+                            {
+                                session_salt = next_salt;
+                                listen_key = next_key;
+                                pending.clear();
+                            }
                             set_state(
                                 &state,
                                 ConnectionState::Listening {
@@ -1246,6 +1388,7 @@ fn run_client_active_stream(
     cfg: &AppConfig,
     audio_cfg: HandshakeAudioConfig,
     cipher: SessionCipher,
+    auth_ok_resend: Option<&[u8]>,
     stop: &Arc<AtomicBool>,
     state: &Arc<Mutex<ConnectionState>>,
     banner: &Arc<Mutex<Option<StatusBanner>>>,
@@ -1313,11 +1456,14 @@ fn run_client_active_stream(
 
     let mut replay_window = ReplayWindow::new();
     let mut recv_buf = [0u8; 4096];
+    let mut plaintext_buf = Vec::with_capacity(4096);
     let samples_per_packet = frame_samples * channels;
     let mut decode_f32 = vec![0.0f32; samples_per_packet.max(2048)];
 
+    let stream_started = Instant::now();
     let mut last_packet_at = Instant::now();
     let mut last_rate_tick = Instant::now();
+    let mut last_busy_reply = Instant::now() - Duration::from_secs(1);
     let mut bytes_since_tick: u64 = 0;
     let mut expected_next_seq: Option<u64> = None;
 
@@ -1365,16 +1511,35 @@ fn run_client_active_stream(
         let Ok((len, src)) = socket.recv_from(&mut recv_buf) else {
             continue;
         };
-        if src != peer {
-            continue;
-        }
 
         let pkt = &recv_buf[..len];
         if pkt.len() < 5 || pkt[0..4] != PROTOCOL_MAGIC {
             continue;
         }
 
+        if src != peer {
+            // Inform another Host trying to connect that this Receiver is already busy (rate-limited)
+            if pkt[4] == PacketType::Hello as u8
+                && last_busy_reply.elapsed() >= Duration::from_millis(250)
+            {
+                if let Ok(hn) = handshake::parse_hello(pkt) {
+                    let rej = handshake::build_auth_reject(&hn, AuthRejectReason::SessionBusy);
+                    let _ = socket.send_to(&rej, src);
+                    last_busy_reply = Instant::now();
+                }
+            }
+            continue;
+        }
+
         match PacketType::from_u8(pkt[4]) {
+            Some(PacketType::AuthResponse) => {
+                // If initial AuthOk packets were lost over UDP, retransmit AuthOk during startup window
+                if stream_started.elapsed() <= Duration::from_secs(4) {
+                    if let Some(ok_bytes) = auth_ok_resend {
+                        let _ = socket.send_to(ok_bytes, peer);
+                    }
+                }
+            }
             Some(PacketType::Audio) => {
                 let Ok(hdr) = SessionCipher::peek_audio_header(pkt) else {
                     continue;
@@ -1385,7 +1550,7 @@ fn run_client_active_stream(
                     continue;
                 }
 
-                let Ok((verified_hdr, plaintext)) = cipher.decrypt_audio(pkt) else {
+                let Ok(verified_hdr) = cipher.decrypt_audio_into(pkt, &mut plaintext_buf) else {
                     continue;
                 };
 
@@ -1408,7 +1573,7 @@ fn run_client_active_stream(
 
                 let decoded_samples = if verified_hdr.codec_id == CodecMode::Opus.id() {
                     if let Some(ref mut dec) = opus_dec {
-                        match dec.decode(&plaintext, frame_samples, &mut decode_f32) {
+                        match dec.decode(&plaintext_buf, frame_samples, &mut decode_f32) {
                             Ok(frames) => frames * channels,
                             Err(_) => continue,
                         }
@@ -1416,9 +1581,10 @@ fn run_client_active_stream(
                         continue;
                     }
                 } else {
-                    let count = (plaintext.len() / 2).min(decode_f32.len());
+                    let count = (plaintext_buf.len() / 2).min(decode_f32.len());
                     for i in 0..count {
-                        let sample = i16::from_le_bytes([plaintext[i * 2], plaintext[i * 2 + 1]]);
+                        let sample =
+                            i16::from_le_bytes([plaintext_buf[i * 2], plaintext_buf[i * 2 + 1]]);
                         decode_f32[i] = sample as f32 / 32768.0;
                     }
                     count

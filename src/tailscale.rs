@@ -446,45 +446,72 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    fn parse_hex4(&mut self) -> Option<u16> {
+        if self.pos + 4 > self.bytes.len() {
+            return None;
+        }
+        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).ok()?;
+        let val = u16::from_str_radix(hex, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
     fn parse_string(&mut self) -> Option<String> {
         if self.peek()? != b'"' {
             return None;
         }
         self.pos += 1;
-        let mut out = String::new();
+        let mut out: Vec<u8> = Vec::new();
+        let mut utf8_buf = [0u8; 4];
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             self.pos += 1;
             match b {
-                b'"' => return Some(out),
+                b'"' => return String::from_utf8(out).ok(),
                 b'\\' => {
                     let esc = *self.bytes.get(self.pos)?;
                     self.pos += 1;
                     match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0C),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
                         b'u' => {
-                            if self.pos + 4 <= self.bytes.len() {
-                                if let Ok(hex) =
-                                    std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                            let code = self.parse_hex4()?;
+                            let ch = if (0xD800..=0xDBFF).contains(&code) {
+                                // High surrogate: expect trailing \uXXXX low surrogate
+                                if self.pos + 2 <= self.bytes.len()
+                                    && self.bytes[self.pos] == b'\\'
+                                    && self.bytes[self.pos + 1] == b'u'
                                 {
-                                    if let Ok(code) = u32::from_str_radix(hex, 16) {
-                                        if let Some(ch) = char::from_u32(code) {
-                                            out.push(ch);
-                                        }
+                                    self.pos += 2;
+                                    let low = self.parse_hex4()?;
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        let combined = 0x10000
+                                            + (((code as u32 - 0xD800) << 10)
+                                                | (low as u32 - 0xDC00));
+                                        char::from_u32(combined)
+                                    } else {
+                                        Some('\u{FFFD}')
                                     }
+                                } else {
+                                    Some('\u{FFFD}')
                                 }
-                                self.pos += 4;
+                            } else {
+                                char::from_u32(code as u32)
+                            };
+                            if let Some(c) = ch {
+                                out.extend_from_slice(c.encode_utf8(&mut utf8_buf).as_bytes());
                             }
                         }
-                        other => out.push(other as char),
+                        other => out.push(other),
                     }
                 }
-                other => out.push(other as char),
+                other => out.push(other),
             }
         }
         None
@@ -596,5 +623,22 @@ mod tests {
         assert!(snap.peers[0].online);
         assert!(snap.peers[0].direct);
         assert!(!snap.peers[1].online);
+    }
+
+    #[test]
+    fn json_parser_preserves_utf8_and_surrogate_pairs() {
+        let sample = r#"{
+            "BackendState": "Running",
+            "Self": {
+                "HostName": "José\u2019s 東京-PC \uD83C\uDF99",
+                "TailscaleIPs": ["100.80.1.10"]
+            },
+            "Peer": {}
+        }"#;
+        let snap = parse_tailscale_status_json(sample).unwrap();
+        assert_eq!(
+            snap.self_hostname.as_deref(),
+            Some("José\u{2019}s 東京-PC \u{1F399}")
+        );
     }
 }

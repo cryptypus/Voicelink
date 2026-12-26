@@ -1,25 +1,27 @@
 use crate::audio::{
-    pick_stream_config, resolve_exact_input_device, resolve_physical_output_device, AudioError,
-    LinearResampler,
+    build_f32_input_stream, build_f32_output_stream, pick_stream_config,
+    resolve_exact_input_device, resolve_physical_output_device, AudioError, LinearResampler,
 };
 use crate::config::{CodecMode, HotkeyBinding, IpPreference, P2pCallConfig, P2pCallRole};
 use crate::crypto::{
-    compute_room_hash, handshake, AuthRateLimiter, AuthRejectReason, HandshakeAudioConfig,
-    PacketType, ReplayCheck, ReplayWindow, SessionCipher, SessionKey, PROTOCOL_MAGIC,
+    handshake, AuthRateLimiter, AuthRejectReason, HandshakeAudioConfig, PacketType, ReplayCheck,
+    ReplayWindow, SessionCipher, SessionKey, PROTOCOL_MAGIC,
 };
 use crate::dsp::{
     linear_to_db, soft_limit_tanh, PacketLossConcealer, SharedDspState, VoiceDspProcessor,
 };
-use crate::network::{resolve_target_candidates, BannerLevel, StatusBanner};
+use crate::network::{
+    adapt_target_for_socket, create_low_latency_udp_socket, format_peer, normalize_ip,
+    resolve_target_candidates, BannerLevel, StatusBanner,
+};
 use cpal::traits::{DeviceTrait, StreamTrait};
-use cpal::{SampleFormat, Stream};
+use cpal::Stream;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
-use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::f32::consts::PI;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -40,29 +42,30 @@ const FLAG_PTT_MODE: u8 = 1 << 2;
 const FLAG_SPEAKING: u8 = 1 << 3;
 
 // ============================================================================
-// INVITE LINK FORMATTING & PARSING (`voicelink://<host>:<port>/<room_hash>`)
+// INVITE LINK FORMATTING & PARSING (`voicelink://<host>:<port>`)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedInvite {
     pub host: String,
     pub port: Option<u16>,
-    pub room_hash: Option<String>,
 }
 
-/// Format a shareable P2P invite link: `voicelink://<host>:<port>/<room_hash>`.
-pub fn build_invite_link(host: &str, port: u16, passphrase: &str) -> String {
+/// Format a shareable P2P invite link: `voicelink://<host>:<port>`.
+/// Intentionally omits any hash of the passphrase so shared invite links
+/// never expose an offline brute-force oracle for the room secret code.
+pub fn build_invite_link(host: &str, port: u16) -> String {
     let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
     let formatted_host = if trimmed.contains(':') {
         format!("[{trimmed}]")
     } else {
         trimmed.to_string()
     };
-    let hash = compute_room_hash(passphrase);
-    format!("voicelink://{formatted_host}:{port}/{hash}")
+    format!("voicelink://{formatted_host}:{port}")
 }
 
-/// Parse an invite link (`voicelink://<host>:<port>/<room_hash>`) or raw endpoint (`host:port`, `[ipv6]:port`, IP).
+/// Parse an invite link (`voicelink://<host>:<port>` or legacy `voicelink://<host>:<port>/<tag>`)
+/// or raw endpoint (`host:port`, `[ipv6]:port`, IP).
 pub fn parse_invite_link(input: &str) -> Result<ParsedInvite, String> {
     let raw = input.trim();
     if raw.is_empty() {
@@ -74,19 +77,9 @@ pub fn parse_invite_link(input: &str) -> Result<ParsedInvite, String> {
         .or_else(|| raw.strip_prefix("VOICELINK://"))
         .unwrap_or(raw);
 
-    let (authority, room_hash) = match without_scheme.split_once('/') {
-        Some((a, rest)) => {
-            let clean_hash = rest.trim().trim_matches('/').to_string();
-            (
-                a.trim(),
-                if clean_hash.is_empty() {
-                    None
-                } else {
-                    Some(clean_hash.to_ascii_uppercase())
-                },
-            )
-        }
-        None => (without_scheme.trim(), None),
+    let authority = match without_scheme.split_once('/') {
+        Some((a, _)) => a.trim(),
+        None => without_scheme.trim(),
     };
 
     if authority.is_empty() {
@@ -111,7 +104,6 @@ pub fn parse_invite_link(input: &str) -> Result<ParsedInvite, String> {
         return Ok(ParsedInvite {
             host: v6_host.to_string(),
             port,
-            room_hash,
         });
     }
 
@@ -120,7 +112,6 @@ pub fn parse_invite_link(input: &str) -> Result<ParsedInvite, String> {
         return Ok(ParsedInvite {
             host: authority.to_string(),
             port: None,
-            room_hash,
         });
     }
 
@@ -135,14 +126,12 @@ pub fn parse_invite_link(input: &str) -> Result<ParsedInvite, String> {
         return Ok(ParsedInvite {
             host: h.trim().to_string(),
             port: Some(p),
-            room_hash,
         });
     }
 
     Ok(ParsedInvite {
         host: authority.to_string(),
         port: None,
-        room_hash,
     })
 }
 
@@ -555,7 +544,6 @@ pub enum P2pCallState {
     WaitingForPeer {
         port: u16,
         dual_stack: bool,
-        room_hash: String,
     },
     Connecting {
         detail: String,
@@ -563,7 +551,6 @@ pub enum P2pCallState {
     InCall {
         peer_addr: String,
         fingerprint: String,
-        room_hash: String,
         codec: CodecMode,
     },
 }
@@ -813,10 +800,9 @@ fn start_p2p_capture(
         let _ = prod.push_slice(samples);
     };
 
-    let mut process_hw_f32 = move |hw_samples: &[f32]| {
-        const CHUNK_FRAMES: usize = 512;
+    let process_hw_f32 = move |hw_samples: &[f32]| {
+        const CHUNK_FRAMES: usize = 256;
         let mut mono_buf = [0.0f32; CHUNK_FRAMES];
-        let mut resampled_buf = [0.0f32; CHUNK_FRAMES * 3];
 
         let total_frames = hw_samples.len() / hw_ch;
         let mut offset = 0;
@@ -831,8 +817,9 @@ fn start_p2p_capture(
                 *slot = sum / hw_ch as f32;
             }
             if let Some(ref mut rs) = resampler {
-                let written = rs.process(&mono_buf[..n], &mut resampled_buf);
-                process_mono_48k(&mut resampled_buf[..written]);
+                rs.process_chunked(&mono_buf[..n], |chunk| {
+                    process_mono_48k(chunk);
+                });
             } else {
                 process_mono_48k(&mut mono_buf[..n]);
             }
@@ -840,56 +827,7 @@ fn start_p2p_capture(
         }
     };
 
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_input_stream(
-            &config,
-            move |data: &[f32], _| process_hw_f32(data),
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_input_stream(
-            &config,
-            move |data: &[i16], _| {
-                let mut conv = [0.0f32; 1024];
-                let max_elems = (conv.len() / hw_ch) * hw_ch;
-                let mut idx = 0;
-                while idx < data.len() {
-                    let n = (data.len() - idx).min(max_elems);
-                    for i in 0..n {
-                        conv[i] = data[idx + i] as f32 / 32768.0;
-                    }
-                    process_hw_f32(&conv[..n]);
-                    idx += n;
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_input_stream(
-            &config,
-            move |data: &[u16], _| {
-                let mut conv = [0.0f32; 1024];
-                let max_elems = (conv.len() / hw_ch) * hw_ch;
-                let mut idx = 0;
-                while idx < data.len() {
-                    let n = (data.len() - idx).min(max_elems);
-                    for i in 0..n {
-                        conv[i] = (data[idx + i] as f32 - 32768.0) / 32768.0;
-                    }
-                    process_hw_f32(&conv[..n]);
-                    idx += n;
-                }
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            return Err(AudioError::Config(format!(
-                "Unsupported microphone sample format: {other:?}"
-            )));
-        }
-    }
-    .map_err(|e| AudioError::Stream(format!("Failed to open microphone stream: {e}")))?;
+    let stream = build_f32_input_stream(&device, &config, sample_format, process_hw_f32, err_fn)?;
 
     stream
         .play()
@@ -958,36 +896,13 @@ fn start_p2p_playback(
     let mut peer_speak_hold: u32 = 0;
     let peer_hold_limit = (hw_rate.max(8000) as f32 * 0.180) as u32;
 
-    let mut pull_peer_sample = move |had_underrun: &mut bool| -> f32 {
+    let fill_out = move |out_buf: &mut [f32]| {
+        // Apply overflow drop request once per callback (not per sample frame!)
         let to_skip = skip_cb.swap(0, Ordering::Relaxed);
         if to_skip > 0 {
             let _ = cons.skip(to_skip);
         }
 
-        let avail = cons.occupied_len();
-        if !primed_cb.load(Ordering::Relaxed) {
-            if avail >= target_prime_samples {
-                primed_cb.store(true, Ordering::Relaxed);
-            } else {
-                return plc.on_underrun(0);
-            }
-        }
-
-        if let Some(s) = cons.try_pop() {
-            consec_underruns = 0;
-            plc.on_sample(0, s)
-        } else {
-            *had_underrun = true;
-            consec_underruns = consec_underruns.saturating_add(1);
-            if consec_underruns > P2P_FRAME_SAMPLES {
-                primed_cb.store(false, Ordering::Relaxed);
-                consec_underruns = 0;
-            }
-            plc.on_underrun(0)
-        }
-    };
-
-    let mut fill_out = move |out_buf: &mut [f32]| {
         let pending = live.pending_cue.swap(0, Ordering::Relaxed);
         if pending != 0 {
             cue_synth.trigger(AudioCue::from_u8(pending));
@@ -1000,6 +915,30 @@ fn start_p2p_playback(
         let mut had_underrun = false;
         let mut peer_sum_sq = 0.0f32;
         let mut peer_peak = 0.0f32;
+
+        let mut pull_peer_sample = |had_underrun: &mut bool| -> f32 {
+            let avail = cons.occupied_len();
+            if !primed_cb.load(Ordering::Relaxed) {
+                if avail >= target_prime_samples {
+                    primed_cb.store(true, Ordering::Relaxed);
+                } else {
+                    return plc.on_underrun(0);
+                }
+            }
+
+            if let Some(s) = cons.try_pop() {
+                consec_underruns = 0;
+                plc.on_sample(0, s)
+            } else {
+                *had_underrun = true;
+                consec_underruns = consec_underruns.saturating_add(1);
+                if consec_underruns > P2P_FRAME_SAMPLES {
+                    primed_cb.store(false, Ordering::Relaxed);
+                    consec_underruns = 0;
+                }
+                plc.on_underrun(0)
+            }
+        };
 
         for f in 0..frames {
             let raw_peer = if hw_rate == P2P_SAMPLE_RATE {
@@ -1063,56 +1002,7 @@ fn start_p2p_playback(
         }
     };
 
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| fill_out(data),
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_output_stream(
-            &config,
-            move |data: &mut [i16], _| {
-                let mut tmp = [0.0f32; 1024];
-                let max_elems = (tmp.len() / hw_ch) * hw_ch;
-                let mut idx = 0;
-                while idx < data.len() {
-                    let n = (data.len() - idx).min(max_elems);
-                    fill_out(&mut tmp[..n]);
-                    for i in 0..n {
-                        data[idx + i] = (tmp[i].clamp(-1.0, 1.0) * 32767.0) as i16;
-                    }
-                    idx += n;
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_output_stream(
-            &config,
-            move |data: &mut [u16], _| {
-                let mut tmp = [0.0f32; 1024];
-                let max_elems = (tmp.len() / hw_ch) * hw_ch;
-                let mut idx = 0;
-                while idx < data.len() {
-                    let n = (data.len() - idx).min(max_elems);
-                    fill_out(&mut tmp[..n]);
-                    for i in 0..n {
-                        data[idx + i] = ((tmp[i].clamp(-1.0, 1.0) + 1.0) * 0.5 * 65535.0) as u16;
-                    }
-                    idx += n;
-                }
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            return Err(AudioError::Config(format!(
-                "Unsupported output sample format: {other:?}"
-            )));
-        }
-    }
-    .map_err(|e| AudioError::Stream(format!("Failed to open output stream: {e}")))?;
+    let stream = build_f32_output_stream(&device, &config, sample_format, fill_out, err_fn)?;
 
     stream
         .play()
@@ -1266,91 +1156,8 @@ impl Drop for P2pMicTest {
 }
 
 // ============================================================================
-// DUAL-STACK UDP SOCKET & ADDRESS HELPERS
+// DIRECTIONAL NONCE & METADATA PAYLOAD HELPERS
 // ============================================================================
-
-fn create_dual_stack_p2p_socket(port: u16) -> Result<(UdpSocket, bool, bool), String> {
-    let try_v6 = || -> Result<(UdpSocket, bool, bool), std::io::Error> {
-        let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        let _ = sock.set_reuse_address(true);
-        // IPV6_V6ONLY = false: single dual-stack UDP socket handles IPv6 + IPv4 + Tailscale
-        sock.set_only_v6(false)?;
-        let _ = sock.set_send_buffer_size(64 * 1024);
-        let _ = sock.set_recv_buffer_size(128 * 1024);
-        let bind_addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0));
-        sock.bind(&bind_addr.into())?;
-        let udp: UdpSocket = sock.into();
-        udp.set_read_timeout(Some(Duration::from_millis(20)))?;
-        Ok((udp, true, true))
-    };
-
-    let try_v4 = || -> Result<(UdpSocket, bool, bool), std::io::Error> {
-        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        let _ = sock.set_reuse_address(true);
-        let _ = sock.set_send_buffer_size(64 * 1024);
-        let _ = sock.set_recv_buffer_size(128 * 1024);
-        let bind_addr = SocketAddr::V4(SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port));
-        sock.bind(&bind_addr.into())?;
-        let udp: UdpSocket = sock.into();
-        udp.set_read_timeout(Some(Duration::from_millis(20)))?;
-        Ok((udp, false, false))
-    };
-
-    let map_err = |e: std::io::Error| {
-        if e.kind() == std::io::ErrorKind::AddrInUse {
-            format!(
-                "UDP port {port} is already in use. Choose another P2P port or stop the conflicting app."
-            )
-        } else {
-            format!("Failed to bind P2P UDP port {port}: {e}")
-        }
-    };
-
-    match try_v6() {
-        Ok(ok) => Ok(ok),
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Err(map_err(e)),
-        Err(_) => try_v4().map_err(map_err),
-    }
-}
-
-fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
-fn format_peer_addr(addr: SocketAddr) -> String {
-    match normalize_ip(addr.ip()) {
-        IpAddr::V4(v4) => format!("{v4}:{}", addr.port()),
-        IpAddr::V6(v6) => format!("[{v6}]:{}", addr.port()),
-    }
-}
-
-fn adapt_target_addr(addr: SocketAddr, socket_is_v6: bool) -> Option<SocketAddr> {
-    if socket_is_v6 {
-        match addr {
-            SocketAddr::V6(v6) => Some(SocketAddr::V6(v6)),
-            SocketAddr::V4(v4) => Some(SocketAddr::V6(SocketAddrV6::new(
-                v4.ip().to_ipv6_mapped(),
-                v4.port(),
-                0,
-                0,
-            ))),
-        }
-    } else {
-        match addr {
-            SocketAddr::V4(v4) => Some(SocketAddr::V4(v4)),
-            SocketAddr::V6(v6) => v6
-                .ip()
-                .to_ipv4_mapped()
-                .map(|v4| SocketAddr::V4(SocketAddrV4::new(v4, v6.port()))),
-        }
-    }
-}
 
 /// Construct directional non-overlapping nonce prefixes for full-duplex ChaCha20-Poly1305.
 /// Guarantees zero nonce reuse across both audio AND control domains.
@@ -1367,12 +1174,16 @@ pub fn directional_nonce_prefixes(base: [u8; 4]) -> ([u8; 4], [u8; 4]) {
 }
 
 fn encode_meta_payload(flags: u8, display_name: &str) -> Vec<u8> {
-    let name_bytes = display_name.as_bytes();
-    let len = name_bytes.len().min(64);
-    let mut out = Vec::with_capacity(2 + len);
+    // Truncate cleanly on a UTF-8 character boundary <= 64 bytes
+    let mut end = display_name.len().min(64);
+    while end > 0 && !display_name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let name_bytes = &display_name.as_bytes()[..end];
+    let mut out = Vec::with_capacity(2 + name_bytes.len());
     out.push(flags);
-    out.push(len as u8);
-    out.extend_from_slice(&name_bytes[..len]);
+    out.push(name_bytes.len() as u8);
+    out.extend_from_slice(name_bytes);
     out
 }
 
@@ -1643,16 +1454,16 @@ struct PendingP2pChallenge {
 }
 
 fn run_host_call(mut ctx: WorkerCtx) {
-    let (socket, _is_v6, dual_stack) = match create_dual_stack_p2p_socket(ctx.cfg.port) {
-        Ok(s) => s,
-        Err(e) => {
-            emit_p2p_banner(&ctx.banner, BannerLevel::Error, e);
-            set_p2p_state(&ctx.state, P2pCallState::Idle);
-            return;
-        }
-    };
+    let (socket, _is_v6, dual_stack) =
+        match create_low_latency_udp_socket(ctx.cfg.port, IpPreference::AutoDualStack) {
+            Ok(s) => s,
+            Err(e) => {
+                emit_p2p_banner(&ctx.banner, BannerLevel::Error, e);
+                set_p2p_state(&ctx.state, P2pCallState::Idle);
+                return;
+            }
+        };
 
-    let room_hash = compute_room_hash(ctx.passphrase.as_str());
     set_p2p_state(
         &ctx.state,
         P2pCallState::Connecting {
@@ -1660,8 +1471,8 @@ fn run_host_call(mut ctx: WorkerCtx) {
         },
     );
 
-    let session_salt = handshake::random_bytes_16();
-    let listen_key = match SessionKey::derive(ctx.passphrase.as_str(), &session_salt) {
+    let mut session_salt = handshake::random_bytes_16();
+    let mut listen_key = match SessionKey::derive(ctx.passphrase.as_str(), &session_salt) {
         Ok(k) => k,
         Err(e) => {
             emit_p2p_banner(
@@ -1677,8 +1488,10 @@ fn run_host_call(mut ctx: WorkerCtx) {
     // Open local audio streams immediately so mute/deafen chimes and hot-swap work even while waiting
     let (mut capture_opt, mut playback_opt) = open_initial_audio_streams(&ctx);
 
+    const MAX_PENDING_HANDSHAKES: usize = 256;
     let mut rate_limiter = AuthRateLimiter::default();
     let mut pending: HashMap<SocketAddr, PendingP2pChallenge> = HashMap::new();
+    let mut last_pending_prune = Instant::now();
     let mut recv_buf = [0u8; 4096];
 
     set_p2p_state(
@@ -1686,7 +1499,6 @@ fn run_host_call(mut ctx: WorkerCtx) {
         P2pCallState::WaitingForPeer {
             port: ctx.cfg.port,
             dual_stack,
-            room_hash: room_hash.clone(),
         },
     );
 
@@ -1694,8 +1506,12 @@ fn run_host_call(mut ctx: WorkerCtx) {
         // Handle device hot-swap commands even while waiting in the room
         drain_waiting_commands(&mut ctx, &mut capture_opt, &mut playback_opt);
 
-        let Ok((len, src)) = socket.recv_from(&mut recv_buf) else {
+        if last_pending_prune.elapsed() >= Duration::from_secs(1) {
             pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(10));
+            last_pending_prune = Instant::now();
+        }
+
+        let Ok((len, src)) = socket.recv_from(&mut recv_buf) else {
             continue;
         };
 
@@ -1715,6 +1531,12 @@ fn run_host_call(mut ctx: WorkerCtx) {
                         handshake::build_auth_reject(&host_nonce, AuthRejectReason::RateLimited);
                     let _ = socket.send_to(&rej, src);
                     continue;
+                }
+                if !pending.contains_key(&src) && pending.len() >= MAX_PENDING_HANDSHAKES {
+                    pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(10));
+                    if pending.len() >= MAX_PENDING_HANDSHAKES {
+                        continue;
+                    }
                 }
                 let entry = pending.entry(src).or_insert_with(|| PendingP2pChallenge {
                     host_nonce,
@@ -1764,20 +1586,30 @@ fn run_host_call(mut ctx: WorkerCtx) {
                         let server_challenge = pend.server_challenge;
                         pending.remove(&src);
 
-                        if let Ok(ok_pkt) = handshake::build_auth_ok(
+                        let ok_pkt = handshake::build_auth_ok(
                             &listen_key,
                             &host_nonce,
                             &server_challenge,
                             &nonce_prefix,
-                        ) {
+                        )
+                        .ok();
+                        if let Some(ref ok_bytes) = ok_pkt {
                             for _ in 0..3 {
-                                let _ = socket.send_to(&ok_pkt, src);
+                                let _ = socket.send_to(ok_bytes, src);
                             }
                         }
 
+                        // Derive a unique per-session subkey bound to this handshake transcript
+                        let Ok(stream_key) = listen_key.derive_session_subkey(
+                            &host_nonce,
+                            &server_challenge,
+                            &nonce_prefix,
+                        ) else {
+                            continue;
+                        };
                         let (host_prefix, joiner_prefix) = directional_nonce_prefixes(nonce_prefix);
-                        let tx_cipher = SessionCipher::new(listen_key.clone_key(), host_prefix);
-                        let rx_cipher = SessionCipher::new(listen_key.clone_key(), joiner_prefix);
+                        let tx_cipher = SessionCipher::new(stream_key.clone_key(), host_prefix);
+                        let rx_cipher = SessionCipher::new(stream_key, joiner_prefix);
 
                         let codec = CodecMode::from_id(audio_cfg.codec_id);
                         run_active_full_duplex(
@@ -1786,7 +1618,7 @@ fn run_host_call(mut ctx: WorkerCtx) {
                             tx_cipher,
                             rx_cipher,
                             codec,
-                            &room_hash,
+                            ok_pkt.as_deref(),
                             &mut ctx,
                             &mut capture_opt,
                             &mut playback_opt,
@@ -1804,12 +1636,20 @@ fn run_host_call(mut ctx: WorkerCtx) {
                             if let Ok(mut ps) = ctx.peer_status.lock() {
                                 *ps = PeerStatus::default();
                             }
+                            // Rotate per-session salt for the next caller
+                            let next_salt = handshake::random_bytes_16();
+                            if let Ok(next_key) =
+                                SessionKey::derive(ctx.passphrase.as_str(), &next_salt)
+                            {
+                                session_salt = next_salt;
+                                listen_key = next_key;
+                                pending.clear();
+                            }
                             set_p2p_state(
                                 &ctx.state,
                                 P2pCallState::WaitingForPeer {
                                     port: ctx.cfg.port,
                                     dual_stack,
-                                    room_hash: room_hash.clone(),
                                 },
                             );
                         }
@@ -1877,18 +1717,19 @@ fn run_join_call(mut ctx: WorkerCtx) {
             }
         };
 
-    let (socket, socket_is_v6, _) = match create_dual_stack_p2p_socket(0) {
-        Ok(s) => s,
-        Err(e) => {
-            emit_p2p_banner(&ctx.banner, BannerLevel::Error, e);
-            set_p2p_state(&ctx.state, P2pCallState::Idle);
-            return;
-        }
-    };
+    let (socket, socket_is_v6, _) =
+        match create_low_latency_udp_socket(0, IpPreference::AutoDualStack) {
+            Ok(s) => s,
+            Err(e) => {
+                emit_p2p_banner(&ctx.banner, BannerLevel::Error, e);
+                set_p2p_state(&ctx.state, P2pCallState::Idle);
+                return;
+            }
+        };
 
     let probe_targets: Vec<SocketAddr> = candidates
         .iter()
-        .filter_map(|&a| adapt_target_addr(a, socket_is_v6))
+        .filter_map(|&a| adapt_target_for_socket(a, socket_is_v6))
         .collect();
 
     if probe_targets.is_empty() {
@@ -1901,7 +1742,7 @@ fn run_join_call(mut ctx: WorkerCtx) {
         return;
     }
 
-    let primary_display = format_peer_addr(probe_targets[0]);
+    let primary_display = format_peer(probe_targets[0]);
     set_p2p_state(
         &ctx.state,
         P2pCallState::Connecting {
@@ -2066,12 +1907,27 @@ fn run_join_call(mut ctx: WorkerCtx) {
         return;
     }
 
+    let stream_key = match session_key.derive_session_subkey(
+        &host_nonce,
+        &challenge.server_challenge,
+        &challenge.nonce_prefix,
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            emit_p2p_banner(
+                &ctx.banner,
+                BannerLevel::Error,
+                format!("Session key derivation failed: {e}"),
+            );
+            set_p2p_state(&ctx.state, P2pCallState::Idle);
+            return;
+        }
+    };
     let (host_prefix, joiner_prefix) = directional_nonce_prefixes(challenge.nonce_prefix);
-    let tx_cipher = SessionCipher::new(session_key.clone_key(), joiner_prefix);
-    let rx_cipher = SessionCipher::new(session_key, host_prefix);
+    let tx_cipher = SessionCipher::new(stream_key.clone_key(), joiner_prefix);
+    let rx_cipher = SessionCipher::new(stream_key, host_prefix);
 
     let (mut capture_opt, mut playback_opt) = open_initial_audio_streams(&ctx);
-    let room_hash = compute_room_hash(ctx.passphrase.as_str());
 
     run_active_full_duplex(
         &socket,
@@ -2079,7 +1935,7 @@ fn run_join_call(mut ctx: WorkerCtx) {
         tx_cipher,
         rx_cipher,
         desired_codec,
-        &room_hash,
+        None,
         &mut ctx,
         &mut capture_opt,
         &mut playback_opt,
@@ -2274,7 +2130,7 @@ fn run_active_full_duplex(
     tx_cipher: SessionCipher,
     rx_cipher: SessionCipher,
     desired_codec: CodecMode,
-    room_hash: &str,
+    auth_ok_resend: Option<&[u8]>,
     ctx: &mut WorkerCtx,
     capture_opt: &mut Option<(P2pCaptureHandle, HeapCons<f32>)>,
     playback_opt: &mut Option<(P2pPlaybackHandle, HeapProd<f32>)>,
@@ -2300,7 +2156,7 @@ fn run_active_full_duplex(
         CodecMode::Pcm16
     };
 
-    let peer_display = format_peer_addr(peer);
+    let peer_display = format_peer(peer);
     let fingerprint = tx_cipher.fingerprint().to_string();
 
     ctx.telemetry.reset();
@@ -2316,7 +2172,6 @@ fn run_active_full_duplex(
         P2pCallState::InCall {
             peer_addr: peer_display.clone(),
             fingerprint: fingerprint.clone(),
-            room_hash: room_hash.to_string(),
             codec: active_codec,
         },
     );
@@ -2328,17 +2183,23 @@ fn run_active_full_duplex(
     let mut tx_audio_seq: u64 = 1;
     let mut tx_ctrl_seq: u64 = 1;
     let mut last_ping_rx_seq: u64 = 0;
+    let mut last_pong_rx_seq: u64 = 0;
+    let mut last_meta_rx_seq: u64 = 0;
+    let mut pending_ping_ts: [u64; 4] = [0; 4];
+    let mut pending_ping_idx: usize = 0;
 
     let mut frame_f32 = [0.0f32; P2P_FRAME_SAMPLES];
     let mut payload_buf = [0u8; P2P_FRAME_SAMPLES * 2 + 64];
     let mut wire_buf = Vec::with_capacity(P2P_FRAME_SAMPLES * 2 + 96);
     let mut recv_buf = [0u8; 4096];
+    let mut plaintext_buf = Vec::with_capacity(4096);
     let mut decode_f32 = [0.0f32; P2P_FRAME_SAMPLES * 2];
 
     let session_start = Instant::now();
     let mut last_ping_sent = Instant::now() - Duration::from_secs(2);
     let mut last_meta_sent = Instant::now() - Duration::from_secs(2);
     let mut last_peer_activity = Instant::now();
+    let mut last_busy_reply = Instant::now() - Duration::from_secs(1);
     let mut last_sent_flags: u8 = u8::MAX;
 
     while !ctx.stop.load(Ordering::Relaxed) {
@@ -2442,15 +2303,33 @@ fn run_active_full_duplex(
             let Ok((len, from)) = socket.recv_from(&mut recv_buf) else {
                 break;
             };
-            if from != peer {
-                continue;
-            }
             let pkt = &recv_buf[..len];
             if pkt.len() < 5 || pkt[0..4] != PROTOCOL_MAGIC {
                 continue;
             }
+            if from != peer {
+                if auth_ok_resend.is_some()
+                    && pkt[4] == PacketType::Hello as u8
+                    && last_busy_reply.elapsed() >= Duration::from_millis(250)
+                {
+                    if let Ok(hn) = handshake::parse_hello(pkt) {
+                        let rej = handshake::build_auth_reject(&hn, AuthRejectReason::SessionBusy);
+                        let _ = socket.send_to(&rej, from);
+                        last_busy_reply = Instant::now();
+                    }
+                }
+                continue;
+            }
 
             match PacketType::from_u8(pkt[4]) {
+                Some(PacketType::AuthResponse) => {
+                    // Retransmit AuthOk if initial UDP AuthOk burst was lost during handshake
+                    if session_start.elapsed() <= Duration::from_secs(4) {
+                        if let Some(ok_bytes) = auth_ok_resend {
+                            let _ = socket.send_to(ok_bytes, peer);
+                        }
+                    }
+                }
                 Some(PacketType::Audio) => {
                     let Ok(hdr) = SessionCipher::peek_audio_header(pkt) else {
                         continue;
@@ -2458,7 +2337,7 @@ fn run_active_full_duplex(
                     if replay_window.check(hdr.seq) != ReplayCheck::Accept {
                         continue;
                     }
-                    let Ok((vhdr, plaintext)) = rx_cipher.decrypt_audio(pkt) else {
+                    let Ok(vhdr) = rx_cipher.decrypt_audio_into(pkt, &mut plaintext_buf) else {
                         continue;
                     };
                     replay_window.commit(vhdr.seq);
@@ -2488,7 +2367,7 @@ fn run_active_full_duplex(
 
                     let decoded_n = if vhdr.codec_id == CodecMode::Opus.id() {
                         if let Some(ref mut dec) = opus_dec {
-                            match dec.decode(&plaintext, P2P_FRAME_SAMPLES, &mut decode_f32) {
+                            match dec.decode(&plaintext_buf, P2P_FRAME_SAMPLES, &mut decode_f32) {
                                 Ok(n) => n,
                                 Err(_) => continue,
                             }
@@ -2496,9 +2375,12 @@ fn run_active_full_duplex(
                             continue;
                         }
                     } else {
-                        let count = (plaintext.len() / 2).min(decode_f32.len());
+                        let count = (plaintext_buf.len() / 2).min(decode_f32.len());
                         for i in 0..count {
-                            let s = i16::from_le_bytes([plaintext[i * 2], plaintext[i * 2 + 1]]);
+                            let s = i16::from_le_bytes([
+                                plaintext_buf[i * 2],
+                                plaintext_buf[i * 2 + 1],
+                            ]);
                             decode_f32[i] = s as f32 / 32768.0;
                         }
                         count
@@ -2515,9 +2397,9 @@ fn run_active_full_duplex(
                 }
                 Some(PacketType::Ping) => {
                     if let Ok((PacketType::Ping, pseq, pt)) = rx_cipher.decrypt_control(pkt) {
-                        last_peer_activity = Instant::now();
                         if pseq > last_ping_rx_seq {
                             last_ping_rx_seq = pseq;
+                            last_peer_activity = Instant::now();
                             if let Ok(pong) =
                                 tx_cipher.encrypt_control(PacketType::Pong, tx_ctrl_seq, &pt)
                             {
@@ -2528,20 +2410,29 @@ fn run_active_full_duplex(
                     }
                 }
                 Some(PacketType::Pong) => {
-                    if let Ok((PacketType::Pong, _pseq, pt)) = rx_cipher.decrypt_control(pkt) {
-                        last_peer_activity = Instant::now();
-                        if pt.len() >= 8 {
-                            if let Ok(arr) = pt[0..8].try_into() {
-                                let sent_us = u64::from_le_bytes(arr);
-                                let now_us = session_start.elapsed().as_micros() as u64;
-                                let rtt = now_us.saturating_sub(sent_us);
-                                ctx.telemetry.rtt_us.store(rtt, Ordering::Relaxed);
+                    if let Ok((PacketType::Pong, pseq, pt)) = rx_cipher.decrypt_control(pkt) {
+                        if pseq <= last_pong_rx_seq || pt.len() < 8 {
+                            continue;
+                        }
+                        if let Ok(arr) = pt[0..8].try_into() {
+                            let sent_us = u64::from_le_bytes(arr);
+                            if !pending_ping_ts.contains(&sent_us) {
+                                continue;
                             }
+                            last_pong_rx_seq = pseq;
+                            last_peer_activity = Instant::now();
+                            let now_us = session_start.elapsed().as_micros() as u64;
+                            let rtt = now_us.saturating_sub(sent_us);
+                            ctx.telemetry.rtt_us.store(rtt, Ordering::Relaxed);
                         }
                     }
                 }
                 Some(PacketType::P2pMeta) => {
-                    if let Ok((PacketType::P2pMeta, _mseq, pt)) = rx_cipher.decrypt_control(pkt) {
+                    if let Ok((PacketType::P2pMeta, mseq, pt)) = rx_cipher.decrypt_control(pkt) {
+                        if mseq <= last_meta_rx_seq {
+                            continue;
+                        }
+                        last_meta_rx_seq = mseq;
                         last_peer_activity = Instant::now();
                         if let Some((flags, name)) = decode_meta_payload(&pt) {
                             if let Ok(mut ps) = ctx.peer_status.lock() {
@@ -2575,11 +2466,13 @@ fn run_active_full_duplex(
 
         // 4. Send Ping keepalive every 1 second & check 8-second peer timeout
         if last_ping_sent.elapsed() >= Duration::from_secs(1) {
-            let now_us = session_start.elapsed().as_micros() as u64;
+            let now_us = (session_start.elapsed().as_micros() as u64).max(1);
             if let Ok(ping_pkt) =
                 tx_cipher.encrypt_control(PacketType::Ping, tx_ctrl_seq, &now_us.to_le_bytes())
             {
                 let _ = socket.send_to(&ping_pkt, peer);
+                pending_ping_ts[pending_ping_idx] = now_us;
+                pending_ping_idx = (pending_ping_idx + 1) % pending_ping_ts.len();
                 tx_ctrl_seq = tx_ctrl_seq.saturating_add(1);
             }
             last_ping_sent = Instant::now();
@@ -3034,24 +2927,35 @@ mod tests {
 
     #[test]
     fn invite_link_roundtrip_ipv4_ipv6_tailscale() {
-        let link4 = build_invite_link("100.80.1.25", 48001, "secret-room-42");
-        assert!(link4.starts_with("voicelink://100.80.1.25:48001/"));
+        let link4 = build_invite_link("100.80.1.25", 48001);
+        assert_eq!(link4, "voicelink://100.80.1.25:48001");
         let p4 = parse_invite_link(&link4).unwrap();
         assert_eq!(p4.host, "100.80.1.25");
         assert_eq!(p4.port, Some(48001));
-        assert_eq!(p4.room_hash, Some(compute_room_hash("secret-room-42")));
 
-        let link6 = build_invite_link("2001:db8::42", 48009, "secret-room-42");
-        assert!(link6.starts_with("voicelink://[2001:db8::42]:48009/"));
+        let link6 = build_invite_link("2001:db8::42", 48009);
+        assert_eq!(link6, "voicelink://[2001:db8::42]:48009");
         let p6 = parse_invite_link(&link6).unwrap();
         assert_eq!(p6.host, "2001:db8::42");
         assert_eq!(p6.port, Some(48009));
-        assert_eq!(p6.room_hash, Some(compute_room_hash("secret-room-42")));
+
+        // Legacy invite links with trailing room tag still parse cleanly
+        let legacy = parse_invite_link("voicelink://100.80.1.25:48001/DEADBEEF").unwrap();
+        assert_eq!(legacy.host, "100.80.1.25");
+        assert_eq!(legacy.port, Some(48001));
 
         let raw = parse_invite_link("studio.tail1234.ts.net:48001").unwrap();
         assert_eq!(raw.host, "studio.tail1234.ts.net");
         assert_eq!(raw.port, Some(48001));
-        assert_eq!(raw.room_hash, None);
+    }
+
+    #[test]
+    fn encode_meta_payload_truncates_on_utf8_boundary() {
+        let long_utf8 = "🎙️".repeat(25); // 25 * 7 bytes > 64 bytes
+        let encoded = encode_meta_payload(FLAG_SPEAKING, &long_utf8);
+        let len = encoded[1] as usize;
+        assert!(len <= 64);
+        assert!(std::str::from_utf8(&encoded[2..2 + len]).is_ok());
     }
 
     #[test]

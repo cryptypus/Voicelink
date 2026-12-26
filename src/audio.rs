@@ -194,7 +194,19 @@ pub fn resolve_output_device(preferred: Option<&str>) -> Result<Device, AudioErr
         .ok_or_else(|| AudioError::NoDevice("No audio output device found.".to_string()))
 }
 
-/// Select the lowest-latency stream configuration matching `target_rate` if supported.
+fn sample_format_priority(fmt: SampleFormat) -> Option<i32> {
+    match fmt {
+        SampleFormat::F32 => Some(50),
+        SampleFormat::I32 => Some(40),
+        SampleFormat::I16 => Some(30),
+        SampleFormat::F64 => Some(20),
+        SampleFormat::U16 => Some(10),
+        _ => None,
+    }
+}
+
+/// Select the lowest-latency stream configuration matching `target_rate` if supported,
+/// choosing only sample formats we natively support (`F32`, `I32`, `I16`, `F64`, `U16`).
 pub(crate) fn pick_stream_config(
     device: &Device,
     is_input: bool,
@@ -212,11 +224,12 @@ pub(crate) fn pick_stream_config(
             .map_err(|e| AudioError::Config(format!("Output config error: {e}")))?
     };
 
-    let sample_format = default_cfg.sample_format();
+    let default_fmt = default_cfg.sample_format();
+    let mut chosen_fmt = default_fmt;
     let mut chosen_rate = default_cfg.sample_rate().0;
     let mut chosen_channels = default_cfg.channels();
 
-    // Try to find a range supporting target_rate (48 kHz) and desired channel count
+    // Try to find a range supporting target_rate (48 kHz), desired channels, and a supported format
     let ranges: Vec<cpal::SupportedStreamConfigRange> = if is_input {
         device
             .supported_input_configs()
@@ -232,9 +245,9 @@ pub(crate) fn pick_stream_config(
     if !ranges.is_empty() {
         let mut best_score = i32::MIN;
         for r in &ranges {
-            if r.sample_format() != sample_format {
+            let Some(fmt_prio) = sample_format_priority(r.sample_format()) else {
                 continue;
-            }
+            };
             let supports_target_rate =
                 target_rate >= r.min_sample_rate().0 && target_rate <= r.max_sample_rate().0;
             let rate = if supports_target_rate {
@@ -245,7 +258,10 @@ pub(crate) fn pick_stream_config(
                     .min(target_rate)
                     .max(r.min_sample_rate().0)
             };
-            let mut score = 0;
+            let mut score = fmt_prio;
+            if r.sample_format() == default_fmt {
+                score += 25;
+            }
             if rate == target_rate {
                 score += 100;
             }
@@ -256,18 +272,28 @@ pub(crate) fn pick_stream_config(
             }
             if score > best_score {
                 best_score = score;
+                chosen_fmt = r.sample_format();
                 chosen_rate = rate;
                 chosen_channels = r.channels();
             }
         }
     }
 
+    if sample_format_priority(chosen_fmt).is_none() {
+        return Err(AudioError::Config(format!(
+            "Unsupported hardware sample format: {chosen_fmt:?}"
+        )));
+    }
+
     // Request fixed low-latency buffer if device supports it; otherwise default
-    let fixed_ok = ranges.iter().any(|c| match c.buffer_size() {
-        cpal::SupportedBufferSize::Range { min, max } => {
-            frame_samples >= *min && frame_samples <= *max
-        }
-        cpal::SupportedBufferSize::Unknown => false,
+    let fixed_ok = ranges.iter().any(|c| {
+        c.sample_format() == chosen_fmt
+            && match c.buffer_size() {
+                cpal::SupportedBufferSize::Range { min, max } => {
+                    frame_samples >= *min && frame_samples <= *max
+                }
+                cpal::SupportedBufferSize::Unknown => false,
+            }
     });
     let buffer_size = if fixed_ok {
         BufferSize::Fixed(frame_samples)
@@ -281,7 +307,211 @@ pub(crate) fn pick_stream_config(
         buffer_size,
     };
 
-    Ok((cfg, sample_format))
+    Ok((cfg, chosen_fmt))
+}
+
+/// Shared zero-allocation input stream builder supporting `F32`, `I32`, `I16`, `U16`, and `F64`.
+pub(crate) fn build_f32_input_stream<F, E>(
+    device: &Device,
+    config: &StreamConfig,
+    sample_format: SampleFormat,
+    mut on_f32: F,
+    err_fn: E,
+) -> Result<Stream, AudioError>
+where
+    F: FnMut(&[f32]) + Send + 'static,
+    E: FnMut(cpal::StreamError) + Send + 'static,
+{
+    let hw_ch = (config.channels as usize).max(1);
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            device.build_input_stream(config, move |data: &[f32], _| on_f32(data), err_fn, None)
+        }
+        SampleFormat::I16 => device.build_input_stream(
+            config,
+            move |data: &[i16], _| {
+                let mut conv = [0.0f32; 1024];
+                let max_elems = (conv.len() / hw_ch).max(1) * hw_ch;
+                let max_elems = max_elems.min(conv.len());
+                let mut idx = 0;
+                while idx < data.len() {
+                    let n = (data.len() - idx).min(max_elems);
+                    for i in 0..n {
+                        conv[i] = data[idx + i] as f32 / 32768.0;
+                    }
+                    on_f32(&conv[..n]);
+                    idx += n;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U16 => device.build_input_stream(
+            config,
+            move |data: &[u16], _| {
+                let mut conv = [0.0f32; 1024];
+                let max_elems = ((conv.len() / hw_ch).max(1) * hw_ch).min(conv.len());
+                let mut idx = 0;
+                while idx < data.len() {
+                    let n = (data.len() - idx).min(max_elems);
+                    for i in 0..n {
+                        conv[i] = (data[idx + i] as f32 - 32768.0) / 32768.0;
+                    }
+                    on_f32(&conv[..n]);
+                    idx += n;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I32 => device.build_input_stream(
+            config,
+            move |data: &[i32], _| {
+                let mut conv = [0.0f32; 1024];
+                let max_elems = ((conv.len() / hw_ch).max(1) * hw_ch).min(conv.len());
+                let mut idx = 0;
+                while idx < data.len() {
+                    let n = (data.len() - idx).min(max_elems);
+                    for i in 0..n {
+                        conv[i] = (data[idx + i] as f64 / 2_147_483_648.0) as f32;
+                    }
+                    on_f32(&conv[..n]);
+                    idx += n;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::F64 => device.build_input_stream(
+            config,
+            move |data: &[f64], _| {
+                let mut conv = [0.0f32; 1024];
+                let max_elems = ((conv.len() / hw_ch).max(1) * hw_ch).min(conv.len());
+                let mut idx = 0;
+                while idx < data.len() {
+                    let n = (data.len() - idx).min(max_elems);
+                    for i in 0..n {
+                        conv[i] = data[idx + i] as f32;
+                    }
+                    on_f32(&conv[..n]);
+                    idx += n;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        other => {
+            return Err(AudioError::Config(format!(
+                "Unsupported hardware input sample format: {other:?}"
+            )));
+        }
+    }
+    .map_err(|e| AudioError::Stream(format!("Failed to build input stream: {e}")))?;
+
+    Ok(stream)
+}
+
+/// Shared zero-allocation output stream builder supporting `F32`, `I32`, `I16`, `U16`, and `F64`.
+pub(crate) fn build_f32_output_stream<F, E>(
+    device: &Device,
+    config: &StreamConfig,
+    sample_format: SampleFormat,
+    mut fill_f32: F,
+    err_fn: E,
+) -> Result<Stream, AudioError>
+where
+    F: FnMut(&mut [f32]) + Send + 'static,
+    E: FnMut(cpal::StreamError) + Send + 'static,
+{
+    let hw_ch = (config.channels as usize).max(1);
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_output_stream(
+            config,
+            move |data: &mut [f32], _| fill_f32(data),
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => device.build_output_stream(
+            config,
+            move |data: &mut [i16], _| {
+                let mut tmp = [0.0f32; 1024];
+                let max_elems = ((tmp.len() / hw_ch).max(1) * hw_ch).min(tmp.len());
+                let mut idx = 0;
+                while idx < data.len() {
+                    let n = (data.len() - idx).min(max_elems);
+                    fill_f32(&mut tmp[..n]);
+                    for i in 0..n {
+                        data[idx + i] = (tmp[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+                    }
+                    idx += n;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U16 => device.build_output_stream(
+            config,
+            move |data: &mut [u16], _| {
+                let mut tmp = [0.0f32; 1024];
+                let max_elems = ((tmp.len() / hw_ch).max(1) * hw_ch).min(tmp.len());
+                let mut idx = 0;
+                while idx < data.len() {
+                    let n = (data.len() - idx).min(max_elems);
+                    fill_f32(&mut tmp[..n]);
+                    for i in 0..n {
+                        data[idx + i] = ((tmp[i].clamp(-1.0, 1.0) + 1.0) * 0.5 * 65535.0) as u16;
+                    }
+                    idx += n;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I32 => device.build_output_stream(
+            config,
+            move |data: &mut [i32], _| {
+                let mut tmp = [0.0f32; 1024];
+                let max_elems = ((tmp.len() / hw_ch).max(1) * hw_ch).min(tmp.len());
+                let mut idx = 0;
+                while idx < data.len() {
+                    let n = (data.len() - idx).min(max_elems);
+                    fill_f32(&mut tmp[..n]);
+                    for i in 0..n {
+                        data[idx + i] = (tmp[i].clamp(-1.0, 1.0) as f64 * 2_147_483_647.0) as i32;
+                    }
+                    idx += n;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::F64 => device.build_output_stream(
+            config,
+            move |data: &mut [f64], _| {
+                let mut tmp = [0.0f32; 1024];
+                let max_elems = ((tmp.len() / hw_ch).max(1) * hw_ch).min(tmp.len());
+                let mut idx = 0;
+                while idx < data.len() {
+                    let n = (data.len() - idx).min(max_elems);
+                    fill_f32(&mut tmp[..n]);
+                    for i in 0..n {
+                        data[idx + i] = tmp[i] as f64;
+                    }
+                    idx += n;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        other => {
+            return Err(AudioError::Config(format!(
+                "Unsupported hardware output sample format: {other:?}"
+            )));
+        }
+    }
+    .map_err(|e| AudioError::Stream(format!("Failed to build output stream: {e}")))?;
+
+    Ok(stream)
 }
 
 /// Zero-allocation linear resampler for mismatched hardware sample rates (e.g. 44.1 kHz <-> 48 kHz).
@@ -302,35 +532,49 @@ impl LinearResampler {
         }
     }
 
-    /// Resample interleaved input frames into fixed stack output slice.
-    /// Returns number of output samples written. Zero heap allocations.
+    /// Resample all interleaved frames from `input`, invoking `on_output` with stack-allocated
+    /// chunks until every input frame is consumed (never drops samples at high upsampling ratios
+    /// such as 8 kHz or 16 kHz -> 48 kHz stereo). Zero heap allocations.
     #[inline]
-    pub(crate) fn process(&mut self, input: &[f32], output: &mut [f32]) -> usize {
+    pub(crate) fn process_chunked(&mut self, input: &[f32], mut on_output: impl FnMut(&mut [f32])) {
         let ch = self.channels;
         let in_frames = input.len() / ch;
-        let max_out_frames = output.len() / ch;
-        if in_frames == 0 || max_out_frames == 0 {
-            return 0;
+        if in_frames == 0 {
+            return;
         }
 
-        let mut out_frames = 0;
-        while out_frames < max_out_frames {
-            let idx = self.phase as usize;
-            if idx >= in_frames {
+        const OUT_BUF_LEN: usize = 1024;
+        let mut out_buf = [0.0f32; OUT_BUF_LEN];
+        let max_out_frames = OUT_BUF_LEN / ch;
+
+        loop {
+            let mut out_frames = 0;
+            while out_frames < max_out_frames {
+                let idx = self.phase as usize;
+                if idx >= in_frames {
+                    break;
+                }
+                let frac = (self.phase - idx as f64) as f32;
+                for c in 0..ch {
+                    let s0 = if idx == 0 {
+                        self.prev[c]
+                    } else {
+                        input[(idx - 1) * ch + c]
+                    };
+                    let s1 = input[idx * ch + c];
+                    out_buf[out_frames * ch + c] = s0 + (s1 - s0) * frac;
+                }
+                out_frames += 1;
+                self.phase += self.ratio;
+            }
+
+            if out_frames > 0 {
+                on_output(&mut out_buf[..out_frames * ch]);
+            }
+
+            if (self.phase as usize) >= in_frames {
                 break;
             }
-            let frac = (self.phase - idx as f64) as f32;
-            for c in 0..ch {
-                let s0 = if idx == 0 {
-                    self.prev[c]
-                } else {
-                    input[(idx - 1) * ch + c]
-                };
-                let s1 = input[idx * ch + c];
-                output[out_frames * ch + c] = s0 + (s1 - s0) * frac;
-            }
-            out_frames += 1;
-            self.phase += self.ratio;
         }
 
         // Save last input frame for seamless continuity across callbacks
@@ -341,7 +585,6 @@ impl LinearResampler {
         if self.phase < 0.0 {
             self.phase = 0.0;
         }
-        out_frames * ch
     }
 }
 
@@ -398,10 +641,9 @@ pub fn start_host_capture(
     };
 
     // Helper closure executed strictly with stack buffers (zero heap allocation, zero locks)
-    let mut process_f32_chunk = move |hw_samples: &[f32]| {
-        const CHUNK_FRAMES: usize = 512;
+    let process_f32_chunk = move |hw_samples: &[f32]| {
+        const CHUNK_FRAMES: usize = 256;
         let mut stage_buf = [0.0f32; CHUNK_FRAMES * 2];
-        let mut resampled_buf = [0.0f32; CHUNK_FRAMES * 4];
 
         let total_frames = hw_samples.len() / hw_ch.max(1);
         let mut offset = 0;
@@ -430,10 +672,10 @@ pub fn start_host_capture(
 
             let stage_slice = &mut stage_buf[..n * target_ch];
             if let Some(ref mut rs) = resampler {
-                let written = rs.process(stage_slice, &mut resampled_buf);
-                let out_slice = &mut resampled_buf[..written];
-                dsp.process_in_place(out_slice, &dsp_state);
-                let _ = prod.push_slice(out_slice);
+                rs.process_chunked(stage_slice, |out_slice| {
+                    dsp.process_in_place(out_slice, &dsp_state);
+                    let _ = prod.push_slice(out_slice);
+                });
             } else {
                 dsp.process_in_place(stage_slice, &dsp_state);
                 let _ = prod.push_slice(stage_slice);
@@ -443,59 +685,8 @@ pub fn start_host_capture(
         }
     };
 
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_input_stream(
-            &config,
-            move |data: &[f32], _| {
-                process_f32_chunk(data);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_input_stream(
-            &config,
-            move |data: &[i16], _| {
-                let mut conv = [0.0f32; 1024];
-                let mut idx = 0;
-                while idx < data.len() {
-                    // Align chunk to full hardware frames
-                    let max_elems = (conv.len() / hw_ch.max(1)) * hw_ch.max(1);
-                    let n = (data.len() - idx).min(max_elems);
-                    for i in 0..n {
-                        conv[i] = data[idx + i] as f32 / 32768.0;
-                    }
-                    process_f32_chunk(&conv[..n]);
-                    idx += n;
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_input_stream(
-            &config,
-            move |data: &[u16], _| {
-                let mut conv = [0.0f32; 1024];
-                let mut idx = 0;
-                while idx < data.len() {
-                    let max_elems = (conv.len() / hw_ch.max(1)) * hw_ch.max(1);
-                    let n = (data.len() - idx).min(max_elems);
-                    for i in 0..n {
-                        conv[i] = (data[idx + i] as f32 - 32768.0) / 32768.0;
-                    }
-                    process_f32_chunk(&conv[..n]);
-                    idx += n;
-                }
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            return Err(AudioError::Config(format!(
-                "Unsupported hardware input sample format: {other:?}"
-            )));
-        }
-    }
-    .map_err(|e| AudioError::Stream(format!("Failed to build input stream: {e}")))?;
+    let stream =
+        build_f32_input_stream(&device, &config, sample_format, process_f32_chunk, err_fn)?;
 
     stream
         .play()
@@ -594,54 +785,15 @@ pub fn start_client_playback(
     let mut have_next = false;
 
     // Zero-allocation pull of one source frame from the lock-free ring buffer with PLC
-    let mut pull_source_frame = move |out: &mut [f32; 2], had_underrun: &mut bool| {
-        // Apply overflow drop request lock-free to shed stale latency immediately
+    let jitter_stats = Arc::clone(&jitter);
+    let fill_output_f32 = move |out_buf: &mut [f32]| {
+        // Apply overflow drop request once per callback (not per sample frame!)
         let to_skip = jitter_cb.skip_samples.swap(0, Ordering::Relaxed);
         if to_skip > 0 {
             let aligned = (to_skip / src_ch) * src_ch;
             let _ = cons.skip(aligned);
         }
 
-        let avail = cons.occupied_len();
-        jitter_cb
-            .current_fill_samples
-            .store(avail, Ordering::Relaxed);
-
-        let primed = jitter_cb.primed.load(Ordering::Relaxed);
-        if !primed {
-            let target = jitter_cb.target_samples.load(Ordering::Relaxed);
-            if avail >= target {
-                jitter_cb.primed.store(true, Ordering::Relaxed);
-            } else {
-                for (c, slot) in out.iter_mut().enumerate().take(src_ch) {
-                    *slot = plc.on_underrun(c);
-                }
-                return;
-            }
-        }
-
-        if avail >= src_ch {
-            consecutive_underrun_samples = 0;
-            for (c, slot) in out.iter_mut().enumerate().take(src_ch) {
-                let s = cons.try_pop().unwrap_or(0.0);
-                *slot = plc.on_sample(c, s);
-            }
-        } else {
-            *had_underrun = true;
-            consecutive_underrun_samples = consecutive_underrun_samples.saturating_add(1);
-            // If underrun lasts longer than 1 full frame, re-prime jitter buffer cleanly
-            if consecutive_underrun_samples > frame_samples {
-                jitter_cb.primed.store(false, Ordering::Relaxed);
-                consecutive_underrun_samples = 0;
-            }
-            for (c, slot) in out.iter_mut().enumerate().take(src_ch) {
-                *slot = plc.on_underrun(c);
-            }
-        }
-    };
-
-    let jitter_stats = Arc::clone(&jitter);
-    let mut fill_output_f32 = move |out_buf: &mut [f32]| {
         let frames = out_buf.len() / hw_ch.max(1);
         let muted = meter_state.muted.load(Ordering::Relaxed)
             || meter_state.output_muted.load(Ordering::Relaxed);
@@ -649,6 +801,41 @@ pub fn start_client_playback(
         let mut had_underrun = false;
         let mut sum_sq = 0.0f32;
         let mut peak = 0.0f32;
+
+        let mut pull_source_frame = |out: &mut [f32; 2], had_underrun: &mut bool| {
+            let avail = cons.occupied_len();
+            let primed = jitter_cb.primed.load(Ordering::Relaxed);
+            if !primed {
+                let target = jitter_cb.target_samples.load(Ordering::Relaxed);
+                if avail >= target {
+                    jitter_cb.primed.store(true, Ordering::Relaxed);
+                } else {
+                    for (c, slot) in out.iter_mut().enumerate().take(src_ch) {
+                        *slot = plc.on_underrun(c);
+                    }
+                    return;
+                }
+            }
+
+            if avail >= src_ch {
+                consecutive_underrun_samples = 0;
+                for (c, slot) in out.iter_mut().enumerate().take(src_ch) {
+                    let s = cons.try_pop().unwrap_or(0.0);
+                    *slot = plc.on_sample(c, s);
+                }
+            } else {
+                *had_underrun = true;
+                consecutive_underrun_samples = consecutive_underrun_samples.saturating_add(1);
+                // If underrun lasts longer than 1 full frame, re-prime jitter buffer cleanly
+                if consecutive_underrun_samples > frame_samples {
+                    jitter_cb.primed.store(false, Ordering::Relaxed);
+                    consecutive_underrun_samples = 0;
+                }
+                for (c, slot) in out.iter_mut().enumerate().take(src_ch) {
+                    *slot = plc.on_underrun(c);
+                }
+            }
+        };
 
         for f in 0..frames {
             let frame_vals = if hw_rate == stream_sample_rate {
@@ -698,6 +885,11 @@ pub fn start_client_playback(
             }
         }
 
+        // Update fill telemetry once per callback
+        jitter_cb
+            .current_fill_samples
+            .store(cons.occupied_len(), Ordering::Relaxed);
+
         if had_underrun {
             jitter_stats.underrun_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -707,59 +899,7 @@ pub fn start_client_playback(
         meter_state.update_output_meters(rms, peak, peak > 0.98);
     };
 
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| {
-                fill_output_f32(data);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_output_stream(
-            &config,
-            move |data: &mut [i16], _| {
-                let mut tmp = [0.0f32; 1024];
-                let mut idx = 0;
-                while idx < data.len() {
-                    let max_elems = (tmp.len() / hw_ch.max(1)) * hw_ch.max(1);
-                    let n = (data.len() - idx).min(max_elems);
-                    fill_output_f32(&mut tmp[..n]);
-                    for i in 0..n {
-                        data[idx + i] = (tmp[i].clamp(-1.0, 1.0) * 32767.0) as i16;
-                    }
-                    idx += n;
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_output_stream(
-            &config,
-            move |data: &mut [u16], _| {
-                let mut tmp = [0.0f32; 1024];
-                let mut idx = 0;
-                while idx < data.len() {
-                    let max_elems = (tmp.len() / hw_ch.max(1)) * hw_ch.max(1);
-                    let n = (data.len() - idx).min(max_elems);
-                    fill_output_f32(&mut tmp[..n]);
-                    for i in 0..n {
-                        let s = ((tmp[i].clamp(-1.0, 1.0) + 1.0) * 0.5 * 65535.0) as u16;
-                        data[idx + i] = s;
-                    }
-                    idx += n;
-                }
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            return Err(AudioError::Config(format!(
-                "Unsupported hardware output sample format: {other:?}"
-            )));
-        }
-    }
-    .map_err(|e| AudioError::Stream(format!("Failed to build output stream: {e}")))?;
+    let stream = build_f32_output_stream(&device, &config, sample_format, fill_output_f32, err_fn)?;
 
     stream
         .play()
@@ -806,7 +946,7 @@ pub fn play_output_test_ping(
 
     let mut frame_idx: usize = 0;
 
-    let mut synth_f32 = move |out: &mut [f32]| {
+    let synth_f32 = move |out: &mut [f32]| {
         let ch = channels.max(1);
         let frames = out.len() / ch;
         let sr = sample_rate.max(8000) as f32;
@@ -855,59 +995,7 @@ pub fn play_output_test_ping(
     };
 
     let err_fn = |_err: cpal::StreamError| {};
-
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| synth_f32(data),
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_output_stream(
-            &config,
-            move |data: &mut [i16], _| {
-                let mut tmp = [0.0f32; 1024];
-                let mut idx = 0;
-                let ch = channels.max(1);
-                while idx < data.len() {
-                    let max_elems = (tmp.len() / ch) * ch;
-                    let n = (data.len() - idx).min(max_elems);
-                    synth_f32(&mut tmp[..n]);
-                    for i in 0..n {
-                        data[idx + i] = (tmp[i].clamp(-1.0, 1.0) * 32767.0) as i16;
-                    }
-                    idx += n;
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_output_stream(
-            &config,
-            move |data: &mut [u16], _| {
-                let mut tmp = [0.0f32; 1024];
-                let mut idx = 0;
-                let ch = channels.max(1);
-                while idx < data.len() {
-                    let max_elems = (tmp.len() / ch) * ch;
-                    let n = (data.len() - idx).min(max_elems);
-                    synth_f32(&mut tmp[..n]);
-                    for i in 0..n {
-                        data[idx + i] = ((tmp[i].clamp(-1.0, 1.0) + 1.0) * 0.5 * 65535.0) as u16;
-                    }
-                    idx += n;
-                }
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            return Err(AudioError::Config(format!(
-                "Unsupported output sample format: {other:?}"
-            )));
-        }
-    }
-    .map_err(|e| AudioError::Stream(format!("Failed to open test output stream: {e}")))?;
+    let stream = build_f32_output_stream(&device, &config, sample_format, synth_f32, err_fn)?;
 
     stream
         .play()
@@ -926,4 +1014,151 @@ pub fn play_output_test_ping(
         return Err(AudioError::Stream("Monitor playback timed out".into()));
     }
     Ok((device_name, is_virtual))
+}
+
+/// Start low-latency local headphone monitoring for Host mode (never auto-routes into virtual cables).
+pub fn start_host_monitor_playback(
+    stream_sample_rate: u32,
+    stream_channels: usize,
+    frame_samples: usize,
+) -> Result<(AudioPlaybackHandle, HeapProd<f32>), AudioError> {
+    let device = resolve_physical_output_device(None)?;
+    let device_name = device
+        .name()
+        .unwrap_or_else(|_| "Default Headphones".to_string());
+    let src_ch = stream_channels.clamp(1, 2);
+
+    let (config, sample_format) = pick_stream_config(
+        &device,
+        false,
+        stream_sample_rate,
+        src_ch as u16,
+        frame_samples as u32,
+    )?;
+
+    let hw_rate = config.sample_rate.0;
+    let hw_ch = (config.channels as usize).max(1);
+
+    let rb_cap = (stream_sample_rate as usize / 8).max(frame_samples * 16) * src_ch;
+    let rb = HeapRb::<f32>::new(rb_cap);
+    let (prod, mut cons) = rb.split();
+
+    let jitter = Arc::new(JitterControl::new(frame_samples * 2 * src_ch));
+    let jitter_cb = Arc::clone(&jitter);
+    let device_disconnected = Arc::new(AtomicBool::new(false));
+    let disc_flag = Arc::clone(&device_disconnected);
+    let err_fn = move |_err: cpal::StreamError| {
+        disc_flag.store(true, Ordering::Relaxed);
+    };
+
+    let rate_step = (stream_sample_rate as f64) / (hw_rate.max(8000) as f64);
+    let mut resample_frac = 0.0f64;
+    let mut cur_frame = [0.0f32; 2];
+    let mut next_frame = [0.0f32; 2];
+    let mut have_next = false;
+
+    let fill_monitor = move |out_buf: &mut [f32]| {
+        let to_skip = jitter_cb.skip_samples.swap(0, Ordering::Relaxed);
+        if to_skip > 0 {
+            let aligned = (to_skip / src_ch) * src_ch;
+            let _ = cons.skip(aligned);
+        }
+
+        let frames = out_buf.len() / hw_ch;
+        let mut pull = |out: &mut [f32; 2]| {
+            if cons.occupied_len() >= src_ch {
+                for slot in out.iter_mut().take(src_ch) {
+                    *slot = cons.try_pop().unwrap_or(0.0);
+                }
+            } else {
+                *out = [0.0; 2];
+            }
+        };
+
+        for f in 0..frames {
+            let vals = if hw_rate == stream_sample_rate {
+                let mut v = [0.0f32; 2];
+                pull(&mut v);
+                v
+            } else {
+                if !have_next {
+                    pull(&mut cur_frame);
+                    pull(&mut next_frame);
+                    have_next = true;
+                }
+                while resample_frac >= 1.0 {
+                    cur_frame = next_frame;
+                    pull(&mut next_frame);
+                    resample_frac -= 1.0;
+                }
+                let t = resample_frac as f32;
+                let mut v = [0.0f32; 2];
+                for c in 0..src_ch {
+                    v[c] = cur_frame[c] + (next_frame[c] - cur_frame[c]) * t;
+                }
+                resample_frac += rate_step;
+                v
+            };
+
+            let base = f * hw_ch;
+            for c in 0..hw_ch {
+                out_buf[base + c] = if src_ch == 1 {
+                    vals[0]
+                } else if c < 2 {
+                    vals[c]
+                } else {
+                    0.0
+                };
+            }
+        }
+    };
+
+    let stream = build_f32_output_stream(&device, &config, sample_format, fill_monitor, err_fn)?;
+    stream
+        .play()
+        .map_err(|e| AudioError::Stream(format!("Failed to start headphone monitor: {e}")))?;
+
+    Ok((
+        AudioPlaybackHandle {
+            _stream: stream,
+            device_name,
+            hw_sample_rate: hw_rate,
+            device_disconnected,
+            jitter,
+        },
+        prod,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_resampler_preserves_all_frames_at_high_upsampling_ratios() {
+        // 8 kHz -> 48 kHz (6x upsampling) in stereo, 512 input frames -> ~3072 output frames
+        let mut rs = LinearResampler::new(8_000, 48_000, 2);
+        let input = vec![0.5f32; 512 * 2];
+        let mut total_out_samples = 0usize;
+        rs.process_chunked(&input, |chunk| {
+            total_out_samples += chunk.len();
+        });
+        let out_frames = total_out_samples / 2;
+        assert!(
+            (3068..=3076).contains(&out_frames),
+            "Expected ~3072 stereo frames for 6x upsampling, got {out_frames}"
+        );
+
+        // 16 kHz -> 48 kHz (3x upsampling) in stereo, 512 input frames -> ~1536 output frames
+        let mut rs3 = LinearResampler::new(16_000, 48_000, 2);
+        let mut total_out_3x = 0usize;
+        rs3.process_chunked(&input, |chunk| {
+            total_out_3x += chunk.len();
+        });
+        let out_frames_3x = total_out_3x / 2;
+        assert!(
+            (1532..=1540).contains(&out_frames_3x),
+            "Expected ~1536 stereo frames for 3x upsampling, got {out_frames_3x}"
+        );
+    }
 }

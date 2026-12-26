@@ -349,7 +349,7 @@ pub fn render_simple_dashboard(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPa
                                     .desired_width((w - 82.0).clamp(140.0, 225.0))
                                     .hint_text("Enter shared passphrase"),
                             );
-                            if pw_resp.changed() && app.config.remember_password {
+                            if pw_resp.lost_focus() && app.config.remember_password {
                                 app.sync_password_to_keyring();
                             }
                         },
@@ -1603,7 +1603,7 @@ pub fn render_audio_devices_page(app: &mut VoiceLinkApp, ui: &mut Ui, p: &Studio
             ui,
             p,
             "Local Headphone Monitor",
-            "Enable monitoring state (synced with top bar headphones toggle)",
+            "Hear your processed mic audio through physical headphones in Host mode",
             50.0,
             |ui, _| {
                 if toggle_switch(ui, p, &mut app.config.monitor_enabled).changed() {
@@ -1914,7 +1914,7 @@ pub fn render_connection_page(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPal
                 if toggle_switch(ui, p, &mut app.config.upnp_enabled).changed() {
                     app.save_config_quiet();
                     if !app.config.upnp_enabled {
-                        app.upnp.unmap_sync();
+                        app.upnp.unmap_async();
                     } else if running && app.config.mode == AppMode::Client {
                         app.upnp.map_udp_port_async(app.config.port);
                     }
@@ -2271,7 +2271,7 @@ pub fn render_security_page(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalet
                         .desired_width((w - 42.0).clamp(140.0, 265.0))
                         .hint_text("Enter shared passphrase"),
                 );
-                if pw_resp.changed() && app.config.remember_password {
+                if pw_resp.lost_focus() && app.config.remember_password {
                     app.sync_password_to_keyring();
                 }
             },

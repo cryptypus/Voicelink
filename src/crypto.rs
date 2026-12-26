@@ -1,7 +1,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Nonce,
+    aead::{Aead, AeadInPlace, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce, Tag,
 };
 use rand::{rngs::OsRng, RngCore};
 use std::collections::HashMap;
@@ -121,6 +121,10 @@ impl SessionKey {
             .hash_password_into(password.as_bytes(), salt, raw.as_mut())
             .map_err(|e| CryptoError::KdfFailed(e.to_string()))?;
 
+        Self::from_raw(raw)
+    }
+
+    fn from_raw(raw: Zeroizing<[u8; 32]>) -> Result<Self, CryptoError> {
         // Derive a non-secret 32-bit display fingerprint using an AEAD tag over a fixed label
         let cipher = ChaCha20Poly1305::new(raw.as_ref().into());
         let fp_nonce = Nonce::from_slice(&[0xF0; 12]);
@@ -143,6 +147,59 @@ impl SessionKey {
             bytes: raw,
             fingerprint,
         })
+    }
+
+    /// Derive a unique per-session 256-bit subkey bound to the handshake transcript
+    /// (`host_nonce`, `server_challenge`, `nonce_prefix`) so every session uses an
+    /// independent AEAD key even across reconnects.
+    pub fn derive_session_subkey(
+        &self,
+        host_nonce: &[u8; 16],
+        server_challenge: &[u8; 16],
+        nonce_prefix: &[u8; 4],
+    ) -> Result<Self, CryptoError> {
+        let cipher = self.cipher();
+        let mut aad = [0u8; 21 + 16 + 16 + 4];
+        aad[0..21].copy_from_slice(b"VOICELINK-SUBKEY-1-V1");
+        aad[21..37].copy_from_slice(host_nonce);
+        aad[37..53].copy_from_slice(server_challenge);
+        aad[53..57].copy_from_slice(nonce_prefix);
+
+        let mut n1 = [0u8; 12];
+        n1[0] = 0xC1;
+        n1[1..12].copy_from_slice(&host_nonce[0..11]);
+        let t1 = cipher
+            .encrypt(
+                Nonce::from_slice(&n1),
+                Payload {
+                    msg: b"",
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CryptoError::EncryptFailed)?;
+
+        aad[0..21].copy_from_slice(b"VOICELINK-SUBKEY-2-V1");
+        let mut n2 = [0u8; 12];
+        n2[0] = 0xC2;
+        n2[1..12].copy_from_slice(&server_challenge[0..11]);
+        let t2 = cipher
+            .encrypt(
+                Nonce::from_slice(&n2),
+                Payload {
+                    msg: b"",
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CryptoError::EncryptFailed)?;
+
+        if t1.len() != 16 || t2.len() != 16 {
+            return Err(CryptoError::EncryptFailed);
+        }
+
+        let mut raw = Zeroizing::new([0u8; 32]);
+        raw[0..16].copy_from_slice(&t1);
+        raw[16..32].copy_from_slice(&t2);
+        Self::from_raw(raw)
     }
 
     pub fn fingerprint(&self) -> &str {
@@ -196,7 +253,8 @@ impl SessionCipher {
         nonce
     }
 
-    /// Encrypt an audio payload into a complete wire packet.
+    /// Encrypt an audio payload into a complete wire packet with zero heap allocations
+    /// once `out_buf` has sufficient capacity.
     pub fn encrypt_audio(
         &self,
         seq: u64,
@@ -222,20 +280,15 @@ impl SessionCipher {
         let nonce = Nonce::from_slice(&nonce_bytes);
         let cipher = self.key.cipher();
 
-        let ciphertext = cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: plaintext,
-                    aad: &header,
-                },
-            )
-            .map_err(|_| CryptoError::EncryptFailed)?;
-
         out_buf.clear();
-        out_buf.reserve(AUDIO_HEADER_LEN + ciphertext.len());
+        out_buf.reserve(AUDIO_HEADER_LEN + plaintext.len() + AEAD_TAG_LEN);
         out_buf.extend_from_slice(&header);
-        out_buf.extend_from_slice(&ciphertext);
+        out_buf.extend_from_slice(plaintext);
+
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, &header, &mut out_buf[AUDIO_HEADER_LEN..])
+            .map_err(|_| CryptoError::EncryptFailed)?;
+        out_buf.extend_from_slice(tag.as_slice());
         Ok(())
     }
 
@@ -261,30 +314,46 @@ impl SessionCipher {
         })
     }
 
-    /// Decrypt and authenticate an audio packet.
-    pub fn decrypt_audio(
+    /// Decrypt and authenticate an audio packet into a caller-owned reusable buffer
+    /// (zero heap allocations in the hot path once `out_buf` has capacity).
+    pub fn decrypt_audio_into(
         &self,
         packet: &[u8],
-    ) -> Result<(AudioPacketHeader, Vec<u8>), CryptoError> {
+        out_buf: &mut Vec<u8>,
+    ) -> Result<AudioPacketHeader, CryptoError> {
         let header = Self::peek_audio_header(packet)?;
         let aad = &packet[0..AUDIO_HEADER_LEN];
-        let ciphertext = &packet[AUDIO_HEADER_LEN..];
+        let body_end = packet.len() - AEAD_TAG_LEN;
+        let ct_body = &packet[AUDIO_HEADER_LEN..body_end];
+        let tag = Tag::from_slice(&packet[body_end..]);
 
         let nonce_bytes = self.build_audio_nonce(header.seq);
         let nonce = Nonce::from_slice(&nonce_bytes);
         let cipher = self.key.cipher();
 
-        let plaintext = cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad,
-                },
-            )
-            .map_err(|_| CryptoError::DecryptFailed)?;
+        out_buf.clear();
+        out_buf.extend_from_slice(ct_body);
+        if cipher
+            .decrypt_in_place_detached(nonce, aad, out_buf.as_mut_slice(), tag)
+            .is_err()
+        {
+            out_buf.clear();
+            return Err(CryptoError::DecryptFailed);
+        }
 
-        Ok((header, plaintext))
+        Ok(header)
+    }
+
+    /// Decrypt and authenticate an audio packet.
+    #[allow(dead_code)]
+    pub fn decrypt_audio(
+        &self,
+        packet: &[u8],
+    ) -> Result<(AudioPacketHeader, Vec<u8>), CryptoError> {
+        let mut out =
+            Vec::with_capacity(packet.len().saturating_sub(AUDIO_HEADER_LEN + AEAD_TAG_LEN));
+        let header = self.decrypt_audio_into(packet, &mut out)?;
+        Ok((header, out))
     }
 
     /// Encrypt a Ping, Pong, or Disconnect control packet.
@@ -726,12 +795,14 @@ impl ReplayWindow {
 }
 
 /// Per-IP authentication rate limiter to mitigate online password guessing.
+/// Bounded to `max_entries` while strictly preserving active lockouts under spoofed-IP floods.
 #[derive(Debug)]
 pub struct AuthRateLimiter {
     entries: HashMap<IpAddr, RateLimitEntry>,
     max_failures: u32,
     window: Duration,
     lockout: Duration,
+    max_entries: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -754,7 +825,15 @@ impl AuthRateLimiter {
             max_failures,
             window,
             lockout,
+            max_entries: 256,
         }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, e| {
+            e.locked_until.map(|u| now < u).unwrap_or(false)
+                || now.duration_since(e.first_failure) <= self.window
+        });
     }
 
     /// Returns `true` if the IP is allowed to attempt authentication.
@@ -772,6 +851,20 @@ impl AuthRateLimiter {
                 entry.failures = 0;
                 entry.first_failure = now;
             }
+            return true;
+        }
+
+        // Fail-closed for unknown IPs if table is completely saturated with active lockouts
+        if self.entries.len() >= self.max_entries {
+            self.prune_expired(now);
+            let all_locked = self.entries.len() >= self.max_entries
+                && self
+                    .entries
+                    .values()
+                    .all(|e| e.locked_until.map(|u| now < u).unwrap_or(false));
+            if all_locked {
+                return false;
+            }
         }
         true
     }
@@ -780,14 +873,23 @@ impl AuthRateLimiter {
     /// Returns `true` if this failure triggered a lockout.
     pub fn record_failure(&mut self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        // Bound memory against spoofed source IP floods
-        if self.entries.len() > 256 && !self.entries.contains_key(&ip) {
-            self.entries.retain(|_, e| {
-                e.locked_until.map(|u| now < u).unwrap_or(false)
-                    || now.duration_since(e.first_failure) <= self.window
-            });
-            if self.entries.len() > 256 {
-                self.entries.clear();
+        // Bound memory against spoofed source IP floods without ever clearing active lockouts
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&ip) {
+            self.prune_expired(now);
+            if self.entries.len() >= self.max_entries {
+                // Evict only the oldest *unlocked* entry; never evict active lockouts
+                let oldest_unlocked = self
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| !e.locked_until.map(|u| now < u).unwrap_or(false))
+                    .min_by_key(|(_, e)| e.first_failure)
+                    .map(|(&k, _)| k);
+                if let Some(victim) = oldest_unlocked {
+                    self.entries.remove(&victim);
+                } else {
+                    // All slots hold active lockouts; fail-closed without touching them
+                    return true;
+                }
             }
         }
 
@@ -813,25 +915,6 @@ impl AuthRateLimiter {
 
     pub fn record_success(&mut self, ip: IpAddr) {
         self.entries.remove(&ip);
-    }
-}
-
-/// Compute a short deterministic 8-hex-character room tag from a passphrase for invite links.
-pub fn compute_room_hash(passphrase: &str) -> String {
-    const TAG_KEY: &[u8; 32] = b"VOICELINK-P2P-ROOM-HASH-KEY-V001";
-    let cipher = ChaCha20Poly1305::new(TAG_KEY.into());
-    let nonce = Nonce::from_slice(&[0xE0; 12]);
-    match cipher.encrypt(
-        nonce,
-        Payload {
-            msg: b"",
-            aad: passphrase.trim().as_bytes(),
-        },
-    ) {
-        Ok(tag) if tag.len() >= 4 => {
-            format!("{:02X}{:02X}{:02X}{:02X}", tag[0], tag[1], tag[2], tag[3])
-        }
-        _ => "00000000".to_string(),
     }
 }
 
@@ -954,5 +1037,55 @@ mod tests {
         assert!(!rl.record_failure(ip));
         assert!(rl.record_failure(ip)); // 3rd failure triggers lockout
         assert!(!rl.is_allowed(ip));
+    }
+
+    #[test]
+    fn rate_limiter_preserves_lockouts_under_spoofed_ip_flood() {
+        let mut rl = AuthRateLimiter::new(2, Duration::from_secs(60), Duration::from_secs(30));
+        let attacker = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert!(!rl.record_failure(attacker));
+        assert!(rl.record_failure(attacker));
+        assert!(!rl.is_allowed(attacker));
+
+        // Flood with 400 distinct spoofed source IPs
+        for i in 0..400u16 {
+            let spoof = IpAddr::V4(Ipv4Addr::new(198, 51, (i / 256) as u8, (i % 256) as u8));
+            let _ = rl.record_failure(spoof);
+        }
+
+        // Attacker lockout MUST still be intact
+        assert!(!rl.is_allowed(attacker));
+    }
+
+    #[test]
+    fn session_subkey_is_unique_per_handshake_transcript() {
+        let salt = handshake::random_bytes_16();
+        let master = SessionKey::derive("SharedSecretPassphrase", &salt).unwrap();
+
+        let h1 = handshake::random_bytes_16();
+        let c1 = handshake::random_bytes_16();
+        let p1 = handshake::random_nonce_prefix();
+
+        let h2 = handshake::random_bytes_16();
+        let c2 = handshake::random_bytes_16();
+        let p2 = handshake::random_nonce_prefix();
+
+        let sk1_a = master.derive_session_subkey(&h1, &c1, &p1).unwrap();
+        let sk1_b = master.derive_session_subkey(&h1, &c1, &p1).unwrap();
+        let sk2 = master.derive_session_subkey(&h2, &c2, &p2).unwrap();
+
+        assert_eq!(sk1_a.fingerprint(), sk1_b.fingerprint());
+        assert_ne!(sk1_a.bytes.as_ref(), sk2.bytes.as_ref());
+
+        // Zero-allocation decrypt_audio_into roundtrip
+        let tx = SessionCipher::new(sk1_a, p1);
+        let rx = SessionCipher::new(sk1_b, p1);
+        let mut wire = Vec::new();
+        let mut plain = Vec::new();
+        tx.encrypt_audio(42, 1, 1, 0, b"hello opus", &mut wire)
+            .unwrap();
+        let hdr = rx.decrypt_audio_into(&wire, &mut plain).unwrap();
+        assert_eq!(hdr.seq, 42);
+        assert_eq!(plain, b"hello opus");
     }
 }

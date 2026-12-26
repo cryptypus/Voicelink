@@ -28,6 +28,7 @@ use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind,
     Vec2,
 };
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,11 +96,19 @@ pub struct VoiceLinkApp {
     last_history_tick: Instant,
     last_frame: Instant,
 
+    // Cached theme palette & debounced config disk writes
+    applied_theme: Option<ThemeMode>,
+    cached_palette: StudioPalette,
+    config_dirty_since: Cell<Option<Instant>>,
+
     // Native tray handle + Win32 HWND for bulletproof Hide/Restore from Tray
     #[cfg(any(windows, target_os = "macos"))]
     _tray_icon: Option<TrayIcon>,
+    #[cfg(any(windows, target_os = "macos"))]
+    tray_thread: Option<std::thread::JoinHandle<()>>,
     tray_stop: Arc<AtomicBool>,
     quit_requested: Arc<AtomicBool>,
+    p2p_active_flag: Arc<AtomicBool>,
     #[cfg(windows)]
     win_hwnd: Option<isize>,
 }
@@ -139,21 +148,30 @@ impl VoiceLinkApp {
 
         let tray_stop = Arc::new(AtomicBool::new(false));
         let quit_requested = Arc::new(AtomicBool::new(false));
+        let p2p_active_flag = Arc::new(AtomicBool::new(false));
 
         #[cfg(any(windows, target_os = "macos"))]
-        let tray_icon = setup_system_tray(
+        let (tray_icon, tray_thread) = match setup_system_tray(
             cc.egui_ctx.clone(),
             Arc::clone(&dsp_state),
+            Arc::clone(&p2p_call.live),
+            Arc::clone(&p2p_active_flag),
             Arc::clone(&tray_stop),
             Arc::clone(&quit_requested),
             #[cfg(windows)]
             win_hwnd,
-        );
+        ) {
+            Some((icon, handle)) => (Some(icon), Some(handle)),
+            None => (None, None),
+        };
 
         let mut latency_history = VecDeque::with_capacity(64);
         for _ in 0..40 {
             latency_history.push_back(0.0);
         }
+
+        let initial_palette = apply_studio_theme(&cc.egui_ctx, config.theme);
+        let initial_theme = config.theme;
 
         let mut app = Self {
             config,
@@ -181,10 +199,16 @@ impl VoiceLinkApp {
             latency_history,
             last_history_tick: Instant::now(),
             last_frame: Instant::now(),
+            applied_theme: Some(initial_theme),
+            cached_palette: initial_palette,
+            config_dirty_since: Cell::new(None),
             #[cfg(any(windows, target_os = "macos"))]
             _tray_icon: tray_icon,
+            #[cfg(any(windows, target_os = "macos"))]
+            tray_thread,
             tray_stop,
             quit_requested,
+            p2p_active_flag,
             #[cfg(windows)]
             win_hwnd,
         };
@@ -198,7 +222,14 @@ impl VoiceLinkApp {
         self.output_devices = list_output_devices();
     }
 
+    /// Mark configuration dirty; flushed to disk after a short debounce so dragging
+    /// sliders/faders never rewrites `config.toml` every frame.
     pub fn save_config_quiet(&self) {
+        self.config_dirty_since.set(Some(Instant::now()));
+    }
+
+    pub fn flush_config_now(&self) {
+        self.config_dirty_since.set(None);
         let _ = self.config.save();
     }
 
@@ -228,7 +259,7 @@ impl VoiceLinkApp {
             self.stop_session();
         }
         self.config.mode = mode;
-        self.upnp.unmap_sync();
+        self.upnp.unmap_async();
         self.save_config_quiet();
         self.sync_discovery_state();
     }
@@ -257,7 +288,7 @@ impl VoiceLinkApp {
     }
 
     pub fn start_session(&mut self) {
-        self.save_config_quiet();
+        self.flush_config_now();
         if self.config.remember_password {
             self.sync_password_to_keyring();
         }
@@ -276,7 +307,7 @@ impl VoiceLinkApp {
 
     pub fn stop_session(&mut self) {
         self.session.stop();
-        self.upnp.unmap_sync();
+        self.upnp.unmap_async();
         if self.config.mode == AppMode::Client {
             self.discovery.stop_advertising();
         }
@@ -891,6 +922,27 @@ impl eframe::App for VoiceLinkApp {
             return;
         }
 
+        // Intercept window close button when System Tray Background Mode is enabled
+        #[cfg(any(windows, target_os = "macos"))]
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.config.minimize_to_tray
+            && self._tray_icon.is_some()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+            return;
+        }
+
+        // Flush debounced config saves once edits settle
+        if let Some(since) = self.config_dirty_since.get() {
+            if since.elapsed() >= Duration::from_millis(350) {
+                self.flush_config_now();
+            }
+        }
+
+        self.p2p_active_flag
+            .store(self.p2p_call.is_active(), Ordering::Relaxed);
+
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
@@ -911,13 +963,19 @@ impl eframe::App for VoiceLinkApp {
             || self.p2p_call.is_active()
             || self.p2p_call.mic_test.is_running()
             || self.p2p_ui.recording_hotkey.is_some()
+            || self.config_dirty_since.get().is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(24));
         } else {
             ctx.request_repaint_after(Duration::from_millis(160));
         }
 
-        let palette = apply_studio_theme(ctx, self.config.theme);
+        // Only rebuild egui Visuals/Style when the user switches themes (not every frame!)
+        if self.applied_theme != Some(self.config.theme) {
+            self.cached_palette = apply_studio_theme(ctx, self.config.theme);
+            self.applied_theme = Some(self.config.theme);
+        }
+        let palette = self.cached_palette;
 
         self.render_top_bar(ctx, &palette);
         if self.config.ui_mode != UiMode::P2pCall {
@@ -983,10 +1041,14 @@ impl eframe::App for VoiceLinkApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.tray_stop.store(true, Ordering::Relaxed);
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(handle) = self.tray_thread.take() {
+            let _ = handle.join();
+        }
         self.p2p_call.mic_test.stop();
         self.p2p_call.leave_call();
         self.stop_session();
-        self.save_config_quiet();
+        self.flush_config_now();
     }
 }
 
@@ -1006,10 +1068,12 @@ fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
 fn setup_system_tray(
     egui_ctx: egui::Context,
     dsp_state: Arc<SharedDspState>,
+    p2p_live: Arc<crate::p2p_call::P2pLiveState>,
+    p2p_active: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     quit_flag: Arc<AtomicBool>,
     #[cfg(windows)] win_hwnd: Option<isize>,
-) -> Option<TrayIcon> {
+) -> Option<(TrayIcon, std::thread::JoinHandle<()>)> {
     let menu = Menu::new();
     let show_item = MenuItem::new("Show VoiceLink", true, None);
     let mute_item = MenuItem::new("Toggle Master Mute", true, None);
@@ -1031,7 +1095,7 @@ fn setup_system_tray(
         .build()
         .ok()?;
 
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         let restore_window = || {
             #[cfg(windows)]
             if let Some(hwnd) = win_hwnd {
@@ -1067,8 +1131,12 @@ fn setup_system_tray(
                 if ev.id == show_id {
                     restore_window();
                 } else if ev.id == mute_id {
-                    let cur = dsp_state.muted.load(Ordering::Relaxed);
-                    dsp_state.muted.store(!cur, Ordering::Relaxed);
+                    if p2p_active.load(Ordering::Relaxed) {
+                        p2p_live.toggle_mute();
+                    } else {
+                        let cur = dsp_state.muted.load(Ordering::Relaxed);
+                        dsp_state.muted.store(!cur, Ordering::Relaxed);
+                    }
                     egui_ctx.request_repaint();
                 } else if ev.id == quit_id {
                     quit_flag.store(true, Ordering::Relaxed);
@@ -1082,7 +1150,7 @@ fn setup_system_tray(
         }
     });
 
-    Some(tray_icon)
+    Some((tray_icon, handle))
 }
 
 #[cfg(any(windows, target_os = "macos"))]

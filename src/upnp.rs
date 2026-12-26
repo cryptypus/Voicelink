@@ -1,9 +1,10 @@
 use igd_next::{PortMappingProtocol, SearchOptions};
 use rand::{rngs::OsRng, RngCore};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum UpnpStatus {
@@ -32,6 +33,7 @@ pub struct ReachabilityReport {
 struct ActiveMapping {
     gateway: igd_next::Gateway,
     external_port: u16,
+    renew_stop: Arc<AtomicBool>,
 }
 
 /// Manages automatic UPnP/IGD UDP port forwarding (IPv4) and dual-stack IPv4/IPv6
@@ -95,9 +97,10 @@ impl UpnpManager {
         fallback_ula
     }
 
-    /// Spawn a background UPnP discovery + port mapping request (never blocks UI).
+    /// Spawn a background UPnP discovery + port mapping request (never blocks UI),
+    /// with automatic background lease renewal every 45 minutes.
     pub fn map_udp_port_async(&self, port: u16) {
-        self.unmap_sync();
+        self.unmap_async();
 
         if let Ok(mut s) = self.status.lock() {
             *s = UpnpStatus::Mapping;
@@ -162,10 +165,18 @@ impl UpnpManager {
                 Err(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             };
 
+            let renew_stop = Arc::new(AtomicBool::new(false));
+            let renew_stop_bg = Arc::clone(&renew_stop);
+            let renew_gw = gateway.clone();
+
             if let Ok(mut a) = active.lock() {
+                if let Some(prev) = a.take() {
+                    prev.renew_stop.store(true, Ordering::Relaxed);
+                }
                 *a = Some(ActiveMapping {
                     gateway,
                     external_port: port,
+                    renew_stop,
                 });
             }
 
@@ -175,13 +186,49 @@ impl UpnpManager {
                     external_port: port,
                 };
             }
+
+            // Periodically renew the 3600s lease every 45 minutes so long sessions never drop
+            let mut last_renew = Instant::now();
+            while !renew_stop_bg.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_secs(1));
+                if renew_stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                if last_renew.elapsed() >= Duration::from_secs(2700) {
+                    let _ = renew_gw.add_port(
+                        PortMappingProtocol::UDP,
+                        port,
+                        local_addr,
+                        3600,
+                        "VoiceLink Encrypted Audio",
+                    );
+                    last_renew = Instant::now();
+                }
+            }
         });
     }
 
-    /// Cleanly remove any active UPnP mapping (called on Stop and Drop).
+    /// Remove any active UPnP mapping on a background thread so the UI never freezes.
+    pub fn unmap_async(&self) {
+        let taken = self.active.lock().ok().and_then(|mut a| a.take());
+        if let Ok(mut s) = self.status.lock() {
+            *s = UpnpStatus::Idle;
+        }
+        if let Some(mapping) = taken {
+            mapping.renew_stop.store(true, Ordering::Relaxed);
+            thread::spawn(move || {
+                let _ = mapping
+                    .gateway
+                    .remove_port(PortMappingProtocol::UDP, mapping.external_port);
+            });
+        }
+    }
+
+    /// Cleanly remove any active UPnP mapping synchronously (used on Drop).
     pub fn unmap_sync(&self) {
         let taken = self.active.lock().ok().and_then(|mut a| a.take());
         if let Some(mapping) = taken {
+            mapping.renew_stop.store(true, Ordering::Relaxed);
             let _ = mapping
                 .gateway
                 .remove_port(PortMappingProtocol::UDP, mapping.external_port);

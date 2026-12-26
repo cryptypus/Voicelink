@@ -443,10 +443,25 @@ impl Biquad {
     }
 
     #[inline]
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
     fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        let mut z1 = self.b1 * x - self.a1 * y + self.z2;
+        let mut z2 = self.b2 * x - self.a2 * y;
+        // Flush denormals so silent passages never spike CPU on x86
+        if z1.abs() < 1e-20 {
+            z1 = 0.0;
+        }
+        if z2.abs() < 1e-20 {
+            z2 = 0.0;
+        }
+        self.z1 = z1;
+        self.z2 = z2;
         y
     }
 }
@@ -465,6 +480,7 @@ pub struct VoiceDspProcessor {
     // Filters (stack-allocated for up to stereo)
     hpf: [Biquad; 2],
     cached_hpf_hz: f32,
+    prev_hpf_on: bool,
 
     eq_low: [Biquad; 2],
     eq_mid: [Biquad; 2],
@@ -472,6 +488,7 @@ pub struct VoiceDspProcessor {
     cached_eq_low: f32,
     cached_eq_mid: f32,
     cached_eq_high: f32,
+    prev_eq_on: bool,
 
     // Noise gate state
     env_level: f32,
@@ -512,6 +529,7 @@ impl VoiceDspProcessor {
             channels: ch,
             hpf,
             cached_hpf_hz: default_hz,
+            prev_hpf_on: false,
 
             eq_low: [Biquad::default(); 2],
             eq_mid: [Biquad::default(); 2],
@@ -519,6 +537,7 @@ impl VoiceDspProcessor {
             cached_eq_low: 0.0,
             cached_eq_mid: 0.0,
             cached_eq_high: 0.0,
+            prev_eq_on: false,
 
             env_level: 0.0,
             gate_gain: 1.0,
@@ -543,8 +562,14 @@ impl VoiceDspProcessor {
     /// Process interleaved float samples in-place. Strictly zero allocations, zero locks.
     #[inline]
     pub fn process_in_place(&mut self, samples: &mut [f32], state: &SharedDspState) {
-        // Update filter coefficients only when user changes knobs
+        // Update filter coefficients only when user changes knobs; reset state on bypass -> active
         let hpf_on = state.hpf_enabled.load(Ordering::Relaxed);
+        if hpf_on && !self.prev_hpf_on {
+            for bq in &mut self.hpf {
+                bq.reset();
+            }
+        }
+        self.prev_hpf_on = hpf_on;
         let hpf_hz = state.hpf_cutoff_hz();
         if hpf_on && (hpf_hz - self.cached_hpf_hz).abs() > 0.25 {
             for bq in &mut self.hpf {
@@ -554,6 +579,18 @@ impl VoiceDspProcessor {
         }
 
         let eq_on = state.eq_enabled.load(Ordering::Relaxed);
+        if eq_on && !self.prev_eq_on {
+            for bq in &mut self.eq_low {
+                bq.reset();
+            }
+            for bq in &mut self.eq_mid {
+                bq.reset();
+            }
+            for bq in &mut self.eq_high {
+                bq.reset();
+            }
+        }
+        self.prev_eq_on = eq_on;
         if eq_on {
             let low = state.eq_low_db();
             if (low - self.cached_eq_low).abs() > 0.05 {
@@ -789,8 +826,8 @@ pub fn linear_to_db(linear: f32) -> f32 {
 pub struct PacketLossConcealer {
     last_sample: [f32; 2],
     decay: f32,
-    in_concealment: bool,
-    fade_in_gain: f32,
+    in_concealment: [bool; 2],
+    fade_in_gain: [f32; 2],
     fade_in_step: f32,
 }
 
@@ -802,8 +839,8 @@ impl PacketLossConcealer {
         Self {
             last_sample: [0.0; 2],
             decay,
-            in_concealment: false,
-            fade_in_gain: 1.0,
+            in_concealment: [false; 2],
+            fade_in_gain: [1.0; 2],
             fade_in_step,
         }
     }
@@ -811,10 +848,10 @@ impl PacketLossConcealer {
     #[inline]
     pub fn on_sample(&mut self, channel: usize, sample: f32) -> f32 {
         let c = channel.min(1);
-        let out = if self.in_concealment || self.fade_in_gain < 1.0 {
-            self.in_concealment = false;
-            self.fade_in_gain = (self.fade_in_gain + self.fade_in_step).min(1.0);
-            self.last_sample[c] * (1.0 - self.fade_in_gain) + sample * self.fade_in_gain
+        let out = if self.in_concealment[c] || self.fade_in_gain[c] < 1.0 {
+            self.in_concealment[c] = false;
+            self.fade_in_gain[c] = (self.fade_in_gain[c] + self.fade_in_step).min(1.0);
+            self.last_sample[c] * (1.0 - self.fade_in_gain[c]) + sample * self.fade_in_gain[c]
         } else {
             sample
         };
@@ -825,8 +862,8 @@ impl PacketLossConcealer {
     #[inline]
     pub fn on_underrun(&mut self, channel: usize) -> f32 {
         let c = channel.min(1);
-        self.in_concealment = true;
-        self.fade_in_gain = 0.0;
+        self.in_concealment[c] = true;
+        self.fade_in_gain[c] = 0.0;
         self.last_sample[c] *= self.decay;
         if self.last_sample[c].abs() < 1e-6 {
             self.last_sample[c] = 0.0;
