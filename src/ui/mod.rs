@@ -69,8 +69,8 @@ pub struct VoiceLinkApp {
 
     pub dsp_state: Arc<SharedDspState>,
     pub session: SessionManager,
-    return_audio: SessionManager,
-    call_password: Zeroizing<String>,
+    call_panel_open: bool,
+    talk_button_held: bool,
     tools: session_tools::SessionTools,
     pub upnp: UpnpManager,
     pub discovery: LanDiscovery,
@@ -157,8 +157,8 @@ impl VoiceLinkApp {
             dsp_state,
             session,
             tools: Default::default(),
-            return_audio: SessionManager::new(Arc::new(SharedDspState::default())),
-            call_password: Default::default(),
+            call_panel_open: false,
+            talk_button_held: false,
             upnp: UpnpManager::new(),
             discovery: LanDiscovery::new(),
             tailscale: TailscaleManager::new(),
@@ -226,7 +226,7 @@ impl VoiceLinkApp {
         if self.config.mode == mode {
             return;
         }
-        if self.session.is_running() || self.return_audio.is_running() {
+        if self.session.is_running() {
             self.stop_session();
         }
         self.config.mode = mode;
@@ -260,11 +260,6 @@ impl VoiceLinkApp {
 
     pub fn start_session(&mut self) {
         self.prepare_call();
-        if self.config.peer_call {
-            self.call_password = self.password.clone();
-        } else {
-            self.call_password = Default::default();
-        }
         self.save_config_quiet();
         if self.config.remember_password {
             self.sync_password_to_keyring();
@@ -283,9 +278,10 @@ impl VoiceLinkApp {
     }
 
     pub fn stop_session(&mut self) {
-        self.return_audio.stop();
         self.tools.clear_call();
-        self.call_password = Default::default();
+        self.dsp_state
+            .ptt_enabled
+            .store(self.config.ptt_enabled, Ordering::Relaxed);
         self.session.stop();
         self.upnp.unmap_sync();
         if self.config.mode == AppMode::Client {
@@ -344,13 +340,15 @@ impl VoiceLinkApp {
     }
 
     fn poll_ptt(&self, _ctx: &egui::Context) {
-        if !self.config.ptt_enabled {
+        if !self.config.ptt_enabled || self.tools.call_active {
             return;
         }
         #[cfg(not(windows))]
         {
             let pressed = _ctx.input(|i| i.focused && i.key_down(egui::Key::F9));
-            self.dsp_state.ptt_pressed.store(pressed, Ordering::Relaxed);
+            self.dsp_state
+                .ptt_pressed
+                .store(pressed || self.talk_button_held, Ordering::Relaxed);
         }
         #[cfg(windows)]
         {
@@ -360,7 +358,9 @@ impl VoiceLinkApp {
                     & 0x8000
                     != 0
             };
-            self.dsp_state.ptt_pressed.store(pressed, Ordering::Relaxed);
+            self.dsp_state
+                .ptt_pressed
+                .store(pressed || self.talk_button_held, Ordering::Relaxed);
         }
     }
 
@@ -489,6 +489,10 @@ impl VoiceLinkApp {
                     ) {
                         self.config.ui_mode = ui_mode;
                         self.save_config_quiet();
+                    }
+
+                    if ui.selectable_label(self.call_panel_open, "Call").clicked() {
+                        self.call_panel_open = !self.call_panel_open;
                     }
 
                     if self.config.ui_mode == UiMode::Studio {
@@ -880,7 +884,7 @@ impl eframe::App for VoiceLinkApp {
         self.last_frame = now;
 
         self.tick_session_tools();
-        self.poll_ptt(ctx);
+        self.talk_button_held = false;
         self.update_meters(dt);
 
         if let Some((lvl, msg)) = self.ping_result.lock().ok().and_then(|mut s| s.take()) {
@@ -899,6 +903,10 @@ impl eframe::App for VoiceLinkApp {
         let palette = apply_studio_theme(ctx, self.config.theme);
 
         self.render_top_bar(ctx, &palette);
+        if self.call_panel_open {
+            egui::TopBottomPanel::top("call_controls")
+                .show(ctx, |ui| self.render_call_controls(ui));
+        }
         self.render_footer(ctx, &palette);
         if self.config.ui_mode == UiMode::Studio {
             self.render_nav_rail(ctx, &palette);
@@ -944,6 +952,8 @@ impl eframe::App for VoiceLinkApp {
                         }
                     });
             });
+        self.poll_ptt(ctx);
+        self.update_call_ptt(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

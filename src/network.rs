@@ -1,4 +1,5 @@
 use crate::audio::{start_client_playback, start_host_capture};
+use crate::call_audio::{decode_reply, encode_reply, RETURN_RATE, RETURN_SAMPLES};
 use crate::config::{AppConfig, AppMode, CodecMode, IpPreference};
 use crate::crypto::{
     handshake, AuthRateLimiter, AuthRejectReason, HandshakeAudioConfig, PacketType, ReplayCheck,
@@ -18,6 +19,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+// Duplex capability in the authenticated path-status byte. Legacy peers ignore this bit.
+const DUPLEX_CAPABILITY: u8 = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
     Disconnected,
@@ -847,6 +850,41 @@ fn run_host_session(
     };
 
     let cipher = SessionCipher::new(session_key, challenge.nonce_prefix);
+    let mut return_playback = if cfg.peer_call {
+        let stream = crate::audio::resolve_output_device(cfg.output_device.as_deref(), true)
+            .and_then(|device| {
+                start_client_playback(
+                    device,
+                    RETURN_RATE,
+                    1,
+                    RETURN_SAMPLES,
+                    cfg.jitter_target_packets,
+                    Arc::clone(&telemetry.preview),
+                    Arc::clone(&dsp_state),
+                )
+            });
+        match stream {
+            Ok(pair) => {
+                telemetry
+                    .playback_rate
+                    .store(pair.0.hw_sample_rate, Ordering::Relaxed);
+                Some(pair)
+            }
+            Err(e) => {
+                emit_banner(
+                    &banner,
+                    &logs,
+                    BannerLevel::Error,
+                    format!("Call speaker: {e}"),
+                );
+                set_state(&state, ConnectionState::Disconnected);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let mut last_reply_seq = 0;
     let fingerprint = cipher.fingerprint().to_string();
 
     set_state(
@@ -886,6 +924,18 @@ fn run_host_session(
     let mut bytes_since_tick: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
+        if return_playback
+            .as_ref()
+            .is_some_and(|(output, _)| output.device_disconnected.load(Ordering::Relaxed))
+        {
+            emit_banner(
+                &banner,
+                &logs,
+                BannerLevel::Error,
+                "Call speaker disconnected. Reconnect and restart the call.",
+            );
+            break;
+        }
         if capture_handle.device_disconnected.load(Ordering::Relaxed) {
             telemetry.device_events.fetch_add(1, Ordering::Relaxed);
             emit_banner(
@@ -901,12 +951,27 @@ fn run_host_session(
         }
 
         // Drain incoming control packets (Pong / Disconnect)
-        while let Ok((len, from)) = socket.recv_from(&mut recv_buf) {
+        // Bound each receive burst so incoming audio cannot starve microphone transmission.
+        for _ in 0..8 {
+            let Ok((len, from)) = socket.recv_from(&mut recv_buf) else {
+                break;
+            };
             if from != target_addr {
                 continue;
             }
-            if let Ok((pkt_type, _cseq, pt)) = cipher.decrypt_control(&recv_buf[..len]) {
+            if let Ok((pkt_type, packet_seq, pt)) = cipher.decrypt_control(&recv_buf[..len]) {
                 match pkt_type {
+                    PacketType::ReturnAudio if packet_seq > last_reply_seq => {
+                        if let (Some((_, output)), Some(samples)) =
+                            (&mut return_playback, decode_reply(&pt))
+                        {
+                            last_reply_seq = packet_seq;
+                            if output.vacant_len() >= RETURN_SAMPLES {
+                                let _ = output.push_slice(&samples);
+                            }
+                            telemetry.packets_received.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     PacketType::Pong if matches!(pt.len(), 8..=10) => {
                         if pt.len() == 10 {
                             telemetry.remote_path.store(pt[9] as u32, Ordering::Relaxed);
@@ -945,7 +1010,8 @@ fn run_host_session(
             let now_us = session_start.elapsed().as_micros() as u64;
             let mut probe = now_us.to_le_bytes().to_vec();
             probe.push(
-                4 | u8::from(dsp_state.input_active())
+                4 | (if cfg.peer_call { DUPLEX_CAPABILITY } else { 0 })
+                    | u8::from(dsp_state.input_active())
                     | (u8::from(telemetry.bitrate_kbps() > 0.0) << 1),
             );
             if let Ok(ping_pkt) = cipher.encrypt_control(PacketType::Ping, ctrl_seq, &probe) {
@@ -1026,6 +1092,7 @@ fn run_host_session(
 
     drop(cipher);
     drop(capture_handle);
+    telemetry.playback_rate.store(0, Ordering::Relaxed);
     dsp_state.reset_meters();
     set_state(&state, ConnectionState::Disconnected);
 }
@@ -1128,9 +1195,6 @@ fn run_client_session(
 
         let norm_ip = normalize_ip(src.ip());
 
-        if cfg.return_peer.is_some_and(|peer| peer != norm_ip) {
-            continue;
-        }
         match PacketType::from_u8(pkt[4]) {
             Some(PacketType::Hello) => {
                 let Ok(host_nonce) = handshake::parse_hello(pkt) else {
@@ -1281,8 +1345,16 @@ fn run_client_active_stream(
     let codec = CodecMode::from_id(audio_cfg.codec_id);
     let peer_display = format_peer(peer);
 
+    let device =
+        match crate::audio::resolve_output_device(cfg.output_device.as_deref(), cfg.peer_call) {
+            Ok(device) => device,
+            Err(e) => {
+                emit_banner(banner, logs, BannerLevel::Error, e.to_string());
+                return;
+            }
+        };
     let (playback, mut audio_prod) = match start_client_playback(
-        cfg.output_device.as_deref(),
+        device,
         sample_rate,
         channels,
         frame_samples,
@@ -1344,7 +1416,36 @@ fn run_client_active_stream(
     let mut last_request = None;
     let mut last_rx_count = 0;
 
+    let mut reply_capture: Option<(crate::audio::AudioCaptureHandle, ringbuf::HeapCons<f32>)> =
+        None;
+    let mut reply_seq = 0u64;
+    let mut reply_frame = [0.0; RETURN_SAMPLES];
     while !stop.load(Ordering::Relaxed) {
+        if let Some((capture, input)) = &mut reply_capture {
+            if capture.device_disconnected.load(Ordering::Relaxed) {
+                emit_banner(
+                    banner,
+                    logs,
+                    BannerLevel::Error,
+                    "Call microphone disconnected. Reconnect and restart the call.",
+                );
+                break;
+            }
+            // Snapshot the backlog and service inbound playback between send bursts.
+            for _ in 0..(input.occupied_len() / RETURN_SAMPLES).min(8) {
+                let _ = input.pop_slice(&mut reply_frame);
+                reply_seq += 1;
+                if let Ok(packet) = cipher.encrypt_control(
+                    PacketType::ReturnAudio,
+                    reply_seq,
+                    &encode_reply(&reply_frame),
+                ) {
+                    if socket.send_to(&packet, peer).is_ok() {
+                        telemetry.packets_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         if playback.device_disconnected.load(Ordering::Relaxed) {
             telemetry.device_events.fetch_add(1, Ordering::Relaxed);
             emit_banner(
@@ -1491,9 +1592,36 @@ fn run_client_active_stream(
                     last_request = Some(pseq);
                     if pt.len() == 9 {
                         telemetry.remote_path.store(pt[8] as u32, Ordering::Relaxed);
+                        if cfg.peer_call
+                            && pt[8] & DUPLEX_CAPABILITY != 0
+                            && reply_capture.is_none()
+                        {
+                            match start_host_capture(
+                                cfg.input_device.as_deref(),
+                                RETURN_RATE,
+                                1,
+                                RETURN_SAMPLES,
+                                Arc::clone(dsp_state),
+                            ) {
+                                Ok(stream) => reply_capture = Some(stream),
+                                Err(e) => {
+                                    emit_banner(
+                                        banner,
+                                        logs,
+                                        BannerLevel::Error,
+                                        format!("Call microphone: {e}"),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
                         let count = telemetry.packets_received.load(Ordering::Relaxed);
                         pt.push(
-                            4 | u8::from(count > last_rx_count)
+                            4 | (if reply_capture.is_some() {
+                                DUPLEX_CAPABILITY
+                            } else {
+                                0
+                            }) | u8::from(count > last_rx_count)
                                 | (u8::from(dsp_state.output_active()) << 1),
                         );
                         last_rx_count = count;
@@ -1531,6 +1659,49 @@ fn run_client_active_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_peers_stream_over_the_same_socket_pair() {
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let receiver_addr = receiver.local_addr().unwrap();
+        for socket in [&host, &receiver] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+        }
+        let cipher =
+            || SessionCipher::new(SessionKey::derive("test call", &[1; 16]).unwrap(), [2; 4]);
+        let host_cipher = cipher();
+        let receiver_cipher = cipher();
+        let outgoing = encode_reply(&[0.5; RETURN_SAMPLES]);
+        let incoming = encode_reply(&[-0.25; RETURN_SAMPLES]);
+        let mut forward = Vec::new();
+        let mut buf = [0; 1024];
+        // Both directions send before either side reads, including while both voices are active.
+        for seq in 1..=16 {
+            host_cipher
+                .encrypt_audio(seq, CodecMode::Pcm16.id(), 1, 0, &outgoing, &mut forward)
+                .unwrap();
+            host.send_to(&forward, receiver_addr).unwrap();
+            let reply = receiver_cipher
+                .encrypt_control(PacketType::ReturnAudio, seq, &incoming)
+                .unwrap();
+            receiver.send_to(&reply, host_addr).unwrap();
+
+            let (n, from) = receiver.recv_from(&mut buf).unwrap();
+            assert_eq!(from, host_addr);
+            let (header, audio) = receiver_cipher.decrypt_audio(&buf[..n]).unwrap();
+            assert_eq!(header.seq, seq);
+            assert_eq!(audio.as_slice(), outgoing.as_slice());
+            let (n, from) = host.recv_from(&mut buf).unwrap();
+            assert_eq!(from, receiver_addr);
+            let (kind, received_seq, audio) = host_cipher.decrypt_control(&buf[..n]).unwrap();
+            assert_eq!((kind, received_seq), (PacketType::ReturnAudio, seq));
+            assert_eq!(audio.as_slice(), incoming.as_slice());
+        }
+    }
 
     #[test]
     fn resolves_ipv6_and_ipv4_literals() {

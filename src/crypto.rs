@@ -28,6 +28,7 @@ pub enum PacketType {
     Ping = 0x11,
     Pong = 0x12,
     Disconnect = 0x13,
+    ReturnAudio = 0x14,
 }
 
 impl PacketType {
@@ -42,6 +43,7 @@ impl PacketType {
             0x11 => Some(Self::Ping),
             0x12 => Some(Self::Pong),
             0x13 => Some(Self::Disconnect),
+            0x14 => Some(Self::ReturnAudio),
             _ => None,
         }
     }
@@ -162,7 +164,7 @@ pub struct SessionCipher {
 impl SessionCipher {
     pub fn new(key: SessionKey, mut nonce_prefix: [u8; 4]) -> Self {
         // Reserve top byte < 0xA0 for audio traffic so domain-separated control nonces
-        // (0xA1, 0xA2, 0xB1, 0xB2, 0xB3, 0xF0) can never collide with audio nonces.
+        // (0xA1, 0xA2, 0xB1, 0xB2, 0xB3, 0xB4, 0xF0) can never collide with audio nonces.
         nonce_prefix[0] &= 0x7F;
         Self { key, nonce_prefix }
     }
@@ -288,6 +290,7 @@ impl SessionCipher {
             PacketType::Ping => 0xB1,
             PacketType::Pong => 0xB2,
             PacketType::Disconnect => 0xB3,
+            PacketType::ReturnAudio => 0xB4,
             _ => return Err(CryptoError::MalformedPacket),
         };
 
@@ -327,6 +330,7 @@ impl SessionCipher {
             PacketType::Ping => 0xB1,
             PacketType::Pong => 0xB2,
             PacketType::Disconnect => 0xB3,
+            PacketType::ReturnAudio => 0xB4,
             _ => return Err(CryptoError::MalformedPacket),
         };
         let seq = u64::from_le_bytes(

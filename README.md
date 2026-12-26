@@ -118,9 +118,11 @@ iscc installer\voicelink.iss
 
 ## Two-way P2P calls and receiver talkback
 
+Click **Call** beside **Studio** for the call controls. With the peer address, devices and passphrase configured, choose **Listen for call** on the receiver, then **Start call** on the sender. During a call, **Mute mic** controls outgoing audio and **Turn speaker off** silences incoming audio. Enable **Push to talk** and hold **Hold to talk** to transmit. **End call** closes both audio streams.
+
 1. On both computers, expand **Peer calls & session profiles**, enable **Two-way P2P call**, select a microphone and headphones under **Audio Devices**, and enter the same session passphrase.
-2. Start the receiver. On the sender, enter the receiver's address and port and start streaming. The sender talks over the primary stream. The receiver can hold the on-screen talkback button or F8 with VoiceLink focused to reply. For a full-duplex conversation, select **Open receiver microphone** before starting the receiver.
-3. Both peers need a route to each other. The receiver listens on the configured UDP port and the sender listens on the next port for return audio. For example, with base port 48000, allow inbound UDP 48000 at the receiver and 48001 at the sender. A LAN or Tailscale address works without a public relay. For direct WAN use, forward the return port manually as needed.
+2. Start the receiver, then start the sender. Both microphones are open by default and both people can speak at the same time. To gate only your own microphone, enable **Push to talk** and hold the on-screen talk button or F8 while VoiceLink is focused.
+3. Update both peers to this version. Both directions use the same UDP session. For direct WAN calls, forward the configured UDP port at the receiver. The receiver replies to the address and port from which the sender connected. With **Push to talk** enabled, hold the talk button while speaking. For hands-free conversation, switch it off on both computers.
 
 Leave peer calls off for a one-way virtual microphone session. A named profile saves the peer, devices, codec, and mixer settings. Click its name while stopped to recall it. Passphrases stay outside the profile.
 

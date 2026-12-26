@@ -37,6 +37,7 @@ pub struct SharedDspState {
     tx_gain: AtomicU32,
     output_gain: AtomicU32,
     pub muted: AtomicBool,
+    pub input_muted: AtomicBool,
     pub output_muted: AtomicBool,
     pub ptt_enabled: AtomicBool,
     pub ptt_pressed: AtomicBool,
@@ -86,6 +87,7 @@ impl Default for SharedDspState {
             tx_gain: AtomicU32::new(1.0f32.to_bits()),
             output_gain: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(false),
+            input_muted: AtomicBool::new(false),
             output_muted: AtomicBool::new(false),
             ptt_enabled: AtomicBool::new(false),
             ptt_pressed: AtomicBool::new(false),
@@ -349,7 +351,7 @@ impl SharedDspState {
 
     #[inline]
     pub fn is_effectively_muted(&self) -> bool {
-        if self.muted.load(Ordering::Relaxed) {
+        if self.muted.load(Ordering::Relaxed) || self.input_muted.load(Ordering::Relaxed) {
             return true;
         }
         if self.ptt_enabled.load(Ordering::Relaxed) && !self.ptt_pressed.load(Ordering::Relaxed) {
