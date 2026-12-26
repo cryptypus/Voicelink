@@ -280,7 +280,7 @@ impl VoiceLinkApp {
                                     egui::pos2(x, rect.bottom()),
                                     egui::pos2(x, rect.bottom() - height),
                                 ],
-                                egui::Stroke::new(2.0, ui.visuals().text_color()),
+                                egui::Stroke::new(2.0_f32, ui.visuals().text_color()),
                             );
                         }
                     }
