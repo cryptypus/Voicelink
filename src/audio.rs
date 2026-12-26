@@ -1,4 +1,5 @@
 use crate::dsp::{PacketLossConcealer, SharedDspState, VoiceDspProcessor};
+use crate::stream_quality::Preview;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig, SupportedStreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDeviceInfo {
     pub name: String,
     pub is_default: bool,
@@ -32,7 +33,6 @@ pub fn is_virtual_cable_name(name: &str) -> bool {
         || lower.contains("blackhole")
         || lower.contains("virtual")
         || lower.contains("voicemeeter")
-        || lower.contains("null")
         || lower.contains("voicelink")
 }
 
@@ -491,6 +491,7 @@ pub fn start_client_playback(
     stream_channels: usize,
     frame_samples: usize,
     target_jitter_packets: usize,
+    preview: Arc<std::sync::Mutex<Preview>>,
     meter_state: Arc<SharedDspState>,
 ) -> Result<(AudioPlaybackHandle, HeapProd<f32>), AudioError> {
     let device = resolve_output_device(preferred_device)?;
@@ -641,6 +642,9 @@ pub fn start_client_playback(
             }
         }
 
+        if let Ok(mut clip) = preview.try_lock() {
+            clip.capture(out_buf, hw_ch, hw_rate);
+        }
         if had_underrun {
             jitter_stats.underrun_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -727,10 +731,23 @@ pub fn play_output_test_ping(
     preferred_device: Option<&str>,
     meter_state: Arc<SharedDspState>,
 ) -> Result<(String, bool), AudioError> {
+    play_monitor_audio(preferred_device, meter_state, None)
+}
+
+pub fn play_monitor_audio(
+    preferred_device: Option<&str>,
+    meter_state: Arc<SharedDspState>,
+    preview: Option<Preview>,
+) -> Result<(String, bool), AudioError> {
     let device = resolve_output_device(preferred_device)?;
     let device_name = device
         .name()
         .unwrap_or_else(|_| "Default Output".to_string());
+    if preview.is_some() && Some(device_name.as_str()) != preferred_device {
+        return Err(AudioError::NoDevice(
+            "Selected monitor output unavailable".into(),
+        ));
+    }
     let is_virtual = is_virtual_cable_name(&device_name);
 
     let default_cfg = device
@@ -742,7 +759,11 @@ pub fn play_output_test_ping(
     let channels = default_cfg.channels() as usize;
     let config: StreamConfig = default_cfg.into();
 
-    let total_frames = ((sample_rate as f32) * 0.56) as usize;
+    let total_frames = if preview.is_some() {
+        sample_rate as usize * 5
+    } else {
+        ((sample_rate as f32) * 0.56) as usize
+    };
     let split_frame = ((sample_rate as f32) * 0.16) as usize;
     let done = Arc::new(AtomicBool::new(false));
     let done_cb = Arc::clone(&done);
@@ -757,7 +778,14 @@ pub fn play_output_test_ping(
         let mut peak = 0.0f32;
 
         for f in 0..frames {
-            let s = if frame_idx < total_frames {
+            let s = if let Some(clip) = &preview {
+                let index = (frame_idx as u64 * clip.rate as u64 / sample_rate as u64) as usize;
+                frame_idx += 1;
+                if index >= clip.samples.len() {
+                    done_cb.store(true, Ordering::Relaxed);
+                }
+                clip.samples.get(index).copied().unwrap_or_default()
+            } else if frame_idx < total_frames {
                 let t = frame_idx as f32 / sr;
                 // Pleasant two-tone studio chime: A5 (880 Hz) -> E6 (1318.5 Hz)
                 let val = if frame_idx < split_frame {
@@ -857,10 +885,16 @@ pub fn play_output_test_ping(
         .map_err(|e| AudioError::Stream(format!("Failed to play test ping: {e}")))?;
 
     let start = std::time::Instant::now();
-    while !done.load(Ordering::Relaxed) && start.elapsed() < std::time::Duration::from_millis(850) {
+    while !done.load(Ordering::Relaxed)
+        && start.elapsed()
+            < std::time::Duration::from_secs_f32(total_frames as f32 / sample_rate as f32 + 1.0)
+    {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
     drop(stream);
+    if !done.load(Ordering::Relaxed) {
+        return Err(AudioError::Stream("Monitor playback timed out".into()));
+    }
     Ok((device_name, is_virtual))
 }

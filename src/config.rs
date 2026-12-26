@@ -161,6 +161,12 @@ pub enum IpPreference {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub profiles: std::collections::BTreeMap<String, AppConfig>,
+    #[serde(skip)]
+    pub return_peer: Option<std::net::IpAddr>,
+    pub peer_call: bool,
+    pub open_return_mic: bool,
+    pub adaptive_jitter: bool,
     // General & Theme
     pub mode: AppMode,
     pub ui_mode: UiMode,
@@ -223,6 +229,11 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            profiles: Default::default(),
+            return_peer: None,
+            peer_call: false,
+            open_return_mic: false,
+            adaptive_jitter: true,
             mode: AppMode::Host,
             ui_mode: UiMode::Simple,
             theme: ThemeMode::OledBlack,

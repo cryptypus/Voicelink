@@ -80,7 +80,9 @@ irm https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install
 ```
 This downloads the latest `voicelink.exe` from [GitHub Releases](https://github.com/cryptypus/Voicelink/releases/latest), installs it to `%LOCALAPPDATA%\VoiceLink`, creates Start Menu & Desktop shortcuts, checks for VB-CABLE, and launches VoiceLink.
 
-### macOS & Linux — One-Line Install
+### macOS & Ubuntu — One-Line Install
+
+The installer places the release binary in `~/.local/bin`. It supports Apple Silicon and Intel Macs, and x86-64 Ubuntu desktops.
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install.sh | bash
 ```
@@ -89,13 +91,22 @@ curl -fsSL https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/
 Download directly from [GitHub Releases](https://github.com/cryptypus/Voicelink/releases):
 - **Windows:** `voicelink-windows-x64-portable.zip`, `VoiceLink-Setup-1.0.1-x64.exe`, or standalone `voicelink.exe`
 - **macOS (Apple Silicon):** `voicelink-macos-arm64-portable.zip` (or `.tar.gz`)
+- **macOS (Intel):** `voicelink-macos-x64-portable.zip` (or `voicelink-macos-x64.tar.gz`)
 - **Linux (x64):** `voicelink-linux-x64-portable.zip` (or `.tar.gz`)
 
 ### Build From Source
+
+Use stable Rust. On macOS, install the Xcode Command Line Tools with `xcode-select --install`. On Ubuntu, install the native build dependencies first.
+
+```bash
+sudo apt-get update
+sudo apt-get install build-essential pkg-config libasound2-dev libdbus-1-dev libssl-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+```
+
 ```bash
 git clone https://github.com/cryptypus/Voicelink.git
 cd Voicelink
-cargo run --release
+cargo run --release --locked
 ```
 To build the Windows Setup `.exe` installer with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 ```powershell
@@ -104,6 +115,20 @@ iscc installer\voicelink.iss
 ```
 
 ---
+
+## Two-way P2P calls and receiver talkback
+
+1. On both computers, expand **Peer calls & session profiles**, enable **Two-way P2P call**, select a microphone and headphones under **Audio Devices**, and enter the same session passphrase.
+2. Start the receiver. On the sender, enter the receiver's address and port and start streaming. The sender talks over the primary stream. The receiver can hold the on-screen talkback button or F8 with VoiceLink focused to reply. For a full-duplex conversation, select **Open receiver microphone** before starting the receiver.
+3. Both peers need a route to each other. The receiver listens on the configured UDP port and the sender listens on the next port for return audio. For example, with base port 48000, allow inbound UDP 48000 at the receiver and 48001 at the sender. A LAN or Tailscale address works without a public relay. For direct WAN use, forward the return port manually as needed.
+
+Leave peer calls off for a one-way virtual microphone session. A named profile saves the peer, devices, codec, and mixer settings. Click its name while stopped to recall it. Passphrases stay outside the profile.
+
+### Audio diagnostics
+
+Expand **Audio path & last minute** to see microphone, send, receive, and playback activity. Updated peers exchange activity once per second. The history shows sequence gaps, out-of-order arrivals, playback underruns and audio device events measured on the local primary stream.
+
+During playback, click **Record 5 seconds of receiver output**, select headphones, then click **Play on headphones**. The preview captures the local playback mix in mono and stays in memory. Use the buffer target display to see the receiver's current delay budget. Automatic buffering grows after underruns and shrinks after ten stable seconds. Disable **Adapt receiver jitter buffer** before starting for a fixed target.
 
 ## Setup: Your PC's Mic → Other PC's Mic
 
@@ -117,11 +142,11 @@ iscc installer\voicelink.iss
      pactl load-module module-remap-source master=voicelink_sink.monitor source_name=voicelink_mic source_properties=device.description="VoiceLink_Virtual_Mic"
      ```
 2. Open **VoiceLink** and switch the top toggle to **Client (Receive)**.
-3. Open **Audio Devices** → ensure **Client Virtual Mic Output** is **`CABLE Input (VB-Audio Virtual Cable)`** (auto-detected by default).
-4. Click **Test VB-CABLE** (or **TEST PING** on the Mixer page) and watch **Windows Settings → System → Sound → Input (`CABLE Output`)** or Discord's Mic Test jump!
+3. In **Audio Devices**, select CABLE Input on Windows or BlackHole on macOS. On Ubuntu, select the PulseAudio playback device and route the VoiceLink stream to VoiceLink_Input in `pavucontrol` while the receiver is running.
+4. Click **TEST PING** on the Mixer page and check the input meter in the receiving application.
 5. Open **Security** → set a strong **Session Passphrase** (or click **Generate & Copy**).
 6. Click **Start Receiver** in the bottom-left sidebar.
-7. In Discord, OBS, Zoom, or Teams on the Receiver PC, choose **`CABLE Output (VB-Audio Virtual Cable)`** as your **Microphone**.
+7. In Discord, OBS, Zoom, or Teams on the Receiver PC, choose **CABLE Output**, **BlackHole**, or **VoiceLink_Virtual_Mic** as the microphone for your platform.
 
 ### Step 2 — Sender PC (`Host (Send)`)
 1. Open **VoiceLink** and keep the top toggle on **Host (Send)**.

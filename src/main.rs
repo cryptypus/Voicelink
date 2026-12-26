@@ -6,6 +6,7 @@ mod crypto;
 mod discovery;
 mod dsp;
 mod network;
+mod stream_quality;
 mod tailscale;
 mod ui;
 mod upnp;

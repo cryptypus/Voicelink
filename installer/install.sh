@@ -1,35 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-line installer for macOS & Linux:
-#   curl -fsSL https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install.sh | bash
-REPO="cryptypus/Voicelink"
-INSTALL_DIR="${HOME}/.local/bin"
-mkdir -p "${INSTALL_DIR}"
+case "$(uname -s)/$(uname -m)" in
+  Darwin/arm64) asset=voicelink-macos-arm64.tar.gz ;;
+  Darwin/x86_64) asset=voicelink-macos-x64.tar.gz ;;
+  Linux/x86_64) asset=voicelink-linux-x64.tar.gz ;;
+  *) echo "No prebuilt VoiceLink for $(uname -sm). See the README for source build instructions." >&2; exit 1 ;;
+esac
 
-OS="$(uname -s)"
-if [[ "${OS}" == "Darwin" ]]; then
-  ASSET="voicelink-macos-arm64.tar.gz"
-else
-  ASSET="voicelink-linux-x64.tar.gz"
-fi
-
-URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
-TMP_TAR="$(mktemp)"
-echo "Downloading latest VoiceLink from ${URL}..."
-if curl -fsSL "${URL}" -o "${TMP_TAR}"; then
-  tar -xzf "${TMP_TAR}" -C "${INSTALL_DIR}" voicelink
-  rm -f "${TMP_TAR}"
-  chmod +x "${INSTALL_DIR}/voicelink"
-  echo "[OK] Installed voicelink to ${INSTALL_DIR}/voicelink"
-else
-  rm -f "${TMP_TAR}"
-  echo "Prebuilt asset unavailable; falling back to local Cargo build..."
-  cargo build --release
-  cp target/release/voicelink "${INSTALL_DIR}/voicelink"
-  chmod +x "${INSTALL_DIR}/voicelink"
-fi
-
-if [[ ":${PATH}:" != *":${INSTALL_DIR}:"* ]]; then
-  echo "Add ${INSTALL_DIR} to your PATH to run 'voicelink' from anywhere."
+install_dir="${HOME}/.local/bin"
+mkdir -p "$install_dir"
+# Stage alongside the destination so replacement is atomic after extraction.
+stage="$(mktemp -d "$install_dir/.voicelink.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+curl -fsSL "https://github.com/cryptypus/Voicelink/releases/latest/download/$asset" -o "$stage/release.tar.gz"
+tar -xzf "$stage/release.tar.gz" -C "$stage" voicelink
+chmod 755 "$stage/voicelink"
+mv -f "$stage/voicelink" "$install_dir/voicelink"
+echo "Installed $install_dir/voicelink"
+if [[ ":${PATH}:" != *":${install_dir}:"* ]]; then
+  echo "Add $install_dir to your PATH to run voicelink from anywhere."
 fi
