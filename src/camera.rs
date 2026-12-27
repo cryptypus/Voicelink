@@ -1265,7 +1265,10 @@ fn load_custom_background_rgb(path: &str, dst_w: usize, dst_h: usize) -> Option<
     if meta.len() == 0 || meta.len() > MAX_BG_FILE_BYTES {
         return None;
     }
-    let mut reader = image::ImageReader::open(p).ok()?.with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::open(p)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);

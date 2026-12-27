@@ -1555,10 +1555,7 @@ fn run_host_call(mut ctx: WorkerCtx) {
                             continue;
                         }
                     }
-                    let same_ip_count = pending
-                        .keys()
-                        .filter(|addr| addr.ip() == src.ip())
-                        .count();
+                    let same_ip_count = pending.keys().filter(|addr| addr.ip() == src.ip()).count();
                     if same_ip_count >= MAX_PENDING_PER_IP {
                         continue;
                     }
@@ -2731,8 +2728,9 @@ fn run_active_full_duplex(
                         }
                         if let Ok(arr) = pt[0..8].try_into() {
                             let sent_us = u64::from_le_bytes(arr);
-                            let Some(slot) =
-                                pending_ping_ts.iter_mut().find(|t| **t == sent_us && sent_us > 0)
+                            let Some(slot) = pending_ping_ts
+                                .iter_mut()
+                                .find(|t| **t == sent_us && sent_us > 0)
                             else {
                                 continue;
                             };

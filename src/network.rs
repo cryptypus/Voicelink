@@ -1263,10 +1263,7 @@ fn run_client_session(
                             continue;
                         }
                     }
-                    let same_ip_count = pending
-                        .keys()
-                        .filter(|addr| addr.ip() == src.ip())
-                        .count();
+                    let same_ip_count = pending.keys().filter(|addr| addr.ip() == src.ip()).count();
                     if same_ip_count >= MAX_PENDING_PER_IP {
                         continue;
                     }

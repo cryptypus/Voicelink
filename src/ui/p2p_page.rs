@@ -427,7 +427,9 @@ fn render_lobby_view(app: &mut VoiceLinkApp, ui: &mut Ui, p: &StudioPalette) {
                                     egui::TextEdit::singleline(&mut app.p2p_ui.port_input)
                                         .hint_text("48001"),
                                 )
-                                .on_hover_text("Target UDP port (auto-filled when pasting an invite link)");
+                                .on_hover_text(
+                                    "Target UDP port (auto-filled when pasting an invite link)",
+                                );
                             if port_resp.changed() {
                                 let digits: String = app
                                     .p2p_ui
