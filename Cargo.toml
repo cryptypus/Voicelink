@@ -1,6 +1,6 @@
 [package]
 name = "voicelink"
-version = "1.1.2"
+version = "1.2.0"
 edition = "2021"
 description = "Ultra-low-latency, end-to-end encrypted virtual microphone streaming over LAN, Tailscale, IPv6, and WAN"
 authors = ["Aditya Sharma"]
