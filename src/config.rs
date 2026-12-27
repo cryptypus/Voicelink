@@ -228,6 +228,7 @@ impl CameraResPreset {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn dimensions(self) -> (u32, u32) {
         match self {
             Self::Res720p => (1280, 720),
