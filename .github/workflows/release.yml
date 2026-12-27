@@ -115,8 +115,45 @@ jobs:
             voicelink-linux-x64-portable.zip
             voicelink-linux-x64.tar.gz
 
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Build pure-Kotlin Android APK
+        working-directory: android
+        env:
+          VLK_KEYSTORE_BASE64: ${{ secrets.VLK_KEYSTORE_BASE64 }}
+          VLK_KEYSTORE_PASSWORD: ${{ secrets.VLK_KEYSTORE_PASSWORD }}
+          VLK_KEY_ALIAS: ${{ secrets.VLK_KEY_ALIAS }}
+          VLK_KEY_PASSWORD: ${{ secrets.VLK_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          if [ -n "$VLK_KEYSTORE_BASE64" ] && [ -n "$VLK_KEYSTORE_PASSWORD" ] && [ -n "$VLK_KEY_ALIAS" ] && [ -n "$VLK_KEY_PASSWORD" ]; then
+            echo "$VLK_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/voicelink-release.jks"
+            export VLK_KEYSTORE_PATH="$RUNNER_TEMP/voicelink-release.jks"
+            ./gradlew assembleRelease --no-daemon
+            echo "SIGNED_MODE=release" >> "$GITHUB_ENV"
+          else
+            echo "::warning::VLK_KEYSTORE_* secrets not configured; packaging APK with -PallowDebugSigning=true."
+            ./gradlew assembleRelease -PallowDebugSigning=true --no-daemon
+            echo "SIGNED_MODE=debug" >> "$GITHUB_ENV"
+          fi
+          TAG="${GITHUB_REF_NAME:-v2.1.0}"
+          cp app/build/outputs/apk/release/app-release.apk "../voicelink-android-${TAG}.apk"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: voicelink-android-*.apk
+
   publish-release:
-    needs: [build-windows, build-macos, build-linux]
+    needs: [build-windows, build-macos, build-linux, build-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

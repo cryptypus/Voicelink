@@ -1,27 +1,42 @@
 name: Build Android APK
+
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["mobile/**"]
+    paths: ["android/**"]
+
 jobs:
   apk:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: mobile
+        working-directory: android
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-      - run: npm install --legacy-peer-deps
-      - run: cd android && chmod +x gradlew && ./gradlew assembleRelease
+
+      - name: Build pure-Kotlin release APK
+        env:
+          VLK_KEYSTORE_BASE64: ${{ secrets.VLK_KEYSTORE_BASE64 }}
+          VLK_KEYSTORE_PASSWORD: ${{ secrets.VLK_KEYSTORE_PASSWORD }}
+          VLK_KEY_ALIAS: ${{ secrets.VLK_KEY_ALIAS }}
+          VLK_KEY_PASSWORD: ${{ secrets.VLK_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          if [ -n "$VLK_KEYSTORE_BASE64" ] && [ -n "$VLK_KEYSTORE_PASSWORD" ] && [ -n "$VLK_KEY_ALIAS" ] && [ -n "$VLK_KEY_PASSWORD" ]; then
+            echo "$VLK_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/voicelink-release.jks"
+            export VLK_KEYSTORE_PATH="$RUNNER_TEMP/voicelink-release.jks"
+            ./gradlew assembleRelease --no-daemon
+          else
+            echo "::warning::VLK_KEYSTORE_* secrets not set; building with -PallowDebugSigning=true."
+            ./gradlew assembleRelease -PallowDebugSigning=true --no-daemon
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: voicelink-android-apk
-          path: mobile/android/app/build/outputs/apk/release/app-release.apk
+          path: android/app/build/outputs/apk/release/app-release.apk
