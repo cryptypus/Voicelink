@@ -2,7 +2,7 @@
 ; Compile with: iscc installer\voicelink.iss
 
 #define MyAppName "VoiceLink"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "cryptypus"
 #define MyAppURL "https://github.com/cryptypus/Voicelink"
 #define MyAppExeName "voicelink.exe"
