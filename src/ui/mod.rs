@@ -914,6 +914,8 @@ impl VoiceLinkApp {
 
 impl eframe::App for VoiceLinkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::screen::window(ctx, &self.p2p_call.live.screen);
+
         if self.quit_requested.load(Ordering::Relaxed) {
             self.p2p_call.mic_test.stop();
             self.p2p_call.leave_call();

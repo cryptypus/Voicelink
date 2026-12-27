@@ -20,6 +20,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -295,6 +296,7 @@ impl CueSynth {
 
 /// Lock-free atomic state shared between UI, global hotkey poller, network loop, and `cpal` callbacks.
 pub struct P2pLiveState {
+    pub screen: Arc<crate::screen::ScreenShare>,
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
     pub mic_muted_before_deafen: AtomicBool,
@@ -337,6 +339,7 @@ impl Default for P2pLiveState {
         dsp.limiter_enabled.store(true, Ordering::Relaxed);
 
         Self {
+            screen: Default::default(),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             mic_muted_before_deafen: AtomicBool::new(false),
@@ -2201,6 +2204,10 @@ fn run_active_full_duplex(
     let mut last_peer_activity = Instant::now();
     let mut last_busy_reply = Instant::now() - Duration::from_secs(1);
     let mut last_sent_flags: u8 = u8::MAX;
+    let mut video_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut video_frame: u32 = 0;
+    let mut tx_video_seq: u64 = 1; // never resets within a session key
+    ctx.live.screen.set_in_call(true);
 
     while !ctx.stop.load(Ordering::Relaxed) {
         // 1. Handle live UI commands (hot-swap input/output)
@@ -2447,6 +2454,11 @@ fn run_active_full_duplex(
                         }
                     }
                 }
+                Some(PacketType::Video) => {
+                    if let Ok((PacketType::Video, _, pt)) = rx_cipher.decrypt_control(pkt) {
+                        ctx.live.screen.receive(&pt);
+                    }
+                }
                 Some(PacketType::Disconnect) if rx_cipher.decrypt_control(pkt).is_ok() => {
                     emit_p2p_banner(
                         &ctx.banner,
@@ -2544,10 +2556,31 @@ fn run_active_full_duplex(
             }
         }
 
+        // 7. Screen share: send a few chunks per pass so audio is never held up
+        if !ctx.live.screen.is_sharing() {
+            video_queue.clear();
+        } else if video_queue.is_empty() {
+            if let Some(frame) = ctx.live.screen.take_outgoing() {
+                video_frame += 1;
+                video_queue.extend(crate::screen::split(video_frame, &frame));
+            }
+        }
+        for _ in 0..4 {
+            let Some(chunk) = video_queue.pop_front() else {
+                break;
+            };
+            if let Ok(wire) = tx_cipher.encrypt_control(PacketType::Video, tx_video_seq, &chunk) {
+                let _ = socket.send_to(&wire, peer);
+                tx_video_seq += 1;
+            }
+        }
+
         if !sent_audio {
             thread::sleep(Duration::from_millis(2));
         }
     }
+
+    ctx.live.screen.set_in_call(false);
 
     // Send clean Disconnect burst & zeroize ciphers on drop
     if let Ok(disc) = tx_cipher.encrypt_control(PacketType::Disconnect, tx_ctrl_seq, b"BYE!") {

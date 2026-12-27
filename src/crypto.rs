@@ -29,6 +29,7 @@ pub enum PacketType {
     Pong = 0x12,
     Disconnect = 0x13,
     P2pMeta = 0x15,
+    Video = 0x16,
 }
 
 impl PacketType {
@@ -44,6 +45,7 @@ impl PacketType {
             0x12 => Some(Self::Pong),
             0x13 => Some(Self::Disconnect),
             0x15 => Some(Self::P2pMeta),
+            0x16 => Some(Self::Video),
             _ => None,
         }
     }
@@ -368,6 +370,7 @@ impl SessionCipher {
             PacketType::Pong => 0xB2,
             PacketType::Disconnect => 0xB3,
             PacketType::P2pMeta => 0xB5,
+            PacketType::Video => 0xB6,
             _ => return Err(CryptoError::MalformedPacket),
         };
 
@@ -408,6 +411,7 @@ impl SessionCipher {
             PacketType::Pong => 0xB2,
             PacketType::Disconnect => 0xB3,
             PacketType::P2pMeta => 0xB5,
+            PacketType::Video => 0xB6,
             _ => return Err(CryptoError::MalformedPacket),
         };
         let seq = u64::from_le_bytes(

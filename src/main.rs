@@ -7,6 +7,7 @@ mod discovery;
 mod dsp;
 mod network;
 mod p2p_call;
+mod screen;
 mod tailscale;
 mod ui;
 mod upnp;
