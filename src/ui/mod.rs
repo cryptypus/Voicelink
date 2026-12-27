@@ -222,6 +222,17 @@ impl VoiceLinkApp {
         self.output_devices = list_output_devices();
     }
 
+    pub fn native_hwnd(&self) -> Option<usize> {
+        #[cfg(windows)]
+        {
+            self.win_hwnd.map(|h| h as usize)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Mark configuration dirty; flushed to disk after a short debounce so dragging
     /// sliders/faders never rewrites `config.toml` every frame.
     pub fn save_config_quiet(&self) {
@@ -914,6 +925,8 @@ impl VoiceLinkApp {
 
 impl eframe::App for VoiceLinkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.p2p_call.live.screen.set_repaint_ctx(ctx.clone());
+
         if self.quit_requested.load(Ordering::Relaxed) {
             self.p2p_call.mic_test.stop();
             self.p2p_call.leave_call();
@@ -957,7 +970,12 @@ impl eframe::App for VoiceLinkApp {
             self.session.set_banner(lvl, msg);
         }
 
-        if self.session.is_running()
+        let video_live = self.p2p_call.live.screen.is_sharing()
+            || self.p2p_call.live.screen.has_active_video_stage();
+
+        if video_live {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        } else if self.session.is_running()
             || self.config.ptt_enabled
             || self.ping_in_progress.load(Ordering::Relaxed)
             || self.p2p_call.is_active()
@@ -976,6 +994,8 @@ impl eframe::App for VoiceLinkApp {
             self.applied_theme = Some(self.config.theme);
         }
         let palette = self.cached_palette;
+
+        p2p_page::render_popout_stream_window(self, ctx, &palette);
 
         self.render_top_bar(ctx, &palette);
         if self.config.ui_mode != UiMode::P2pCall {

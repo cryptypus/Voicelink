@@ -166,6 +166,53 @@ pub enum P2pCallRole {
     Join,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScreenResPreset {
+    Res720p,
+    Res1080p,
+    #[default]
+    Res1440p,
+    ResNative,
+}
+
+impl ScreenResPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Res720p => "720p",
+            Self::Res1080p => "1080p",
+            Self::Res1440p => "1440p",
+            Self::ResNative => "Native",
+        }
+    }
+
+    pub fn max_dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Res720p => (1280, 720),
+            Self::Res1080p => (1920, 1080),
+            Self::Res1440p => (2560, 1440),
+            Self::ResNative => (3840, 2160),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScreenFpsPreset {
+    Fps30,
+    #[default]
+    Fps60,
+    Fps120,
+}
+
+impl ScreenFpsPreset {
+    pub fn target_fps(self) -> u32 {
+        match self {
+            Self::Fps30 => 30,
+            Self::Fps60 => 60,
+            Self::Fps120 => 120,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyBinding {
     /// Platform key code (Windows VK code: e.g. 0x56 = 'V', 0x05 = Mouse4, 0x06 = Mouse5).
@@ -213,6 +260,10 @@ pub struct P2pCallConfig {
     pub comp_limiter_enabled: bool,
     pub chimes_enabled: bool,
     pub use_opus: bool,
+    pub screen_resolution: ScreenResPreset,
+    pub screen_fps: ScreenFpsPreset,
+    pub screen_show_cursor: bool,
+    pub screen_preview_self: bool,
 }
 
 impl Default for P2pCallConfig {
@@ -245,6 +296,10 @@ impl Default for P2pCallConfig {
             comp_limiter_enabled: true,
             chimes_enabled: true,
             use_opus: true,
+            screen_resolution: ScreenResPreset::Res1440p,
+            screen_fps: ScreenFpsPreset::Fps60,
+            screen_show_cursor: true,
+            screen_preview_self: true,
         }
     }
 }
