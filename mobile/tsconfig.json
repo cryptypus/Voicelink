@@ -1,0 +1,11 @@
+{
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {
+    "strict": true,
+    "baseUrl": ".",
+    "paths": {
+      "voicelink-native": ["./modules/voicelink-native"]
+    }
+  },
+  "include": ["**/*.ts", "**/*.tsx", "modules/**/*.ts"]
+}

@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+.expo/
+dist/
+web-build/
+
+# Android generated build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.keystore
+!android/app/debug.keystore
+
+# Logs & OS files
+npm-debug.log*
+yarn-error.log*
+.DS_Store
+Thumbs.db
