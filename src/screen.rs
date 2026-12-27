@@ -1095,7 +1095,7 @@ fn run_capture_pipeline(share: Arc<ScreenShare>, generation: u64) {
     }
     drop(recycle_tx);
 
-    let mut capturer = PlatformCapturer::default();
+    let mut capturer = PlatformCapturer::new();
     let mut seq: u32 = 0;
     let mut active_120 = false;
     let mut consecutive_120_ready = 0u8;
@@ -1256,6 +1256,7 @@ fn run_capture_pipeline(share: Arc<ScreenShare>, generation: u64) {
 }
 
 enum CaptureFailure {
+    #[cfg_attr(not(windows), allow(dead_code))]
     Transient,
     Fatal(String),
 }
@@ -1901,6 +1902,10 @@ type PlatformCapturer = win_impl::WinCapturer;
 
 #[cfg(windows)]
 impl win_impl::WinCapturer {
+    fn new() -> Self {
+        Self::default()
+    }
+
     fn capture_bgra(
         &mut self,
         target: &CaptureTarget,
@@ -1915,11 +1920,14 @@ impl win_impl::WinCapturer {
 }
 
 #[cfg(not(windows))]
-#[derive(Default)]
 struct PlatformCapturer;
 
 #[cfg(not(windows))]
 impl PlatformCapturer {
+    fn new() -> Self {
+        Self
+    }
+
     fn capture_bgra(
         &mut self,
         _target: &CaptureTarget,
