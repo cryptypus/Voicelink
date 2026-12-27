@@ -2008,6 +2008,197 @@ pub fn detect_target_refresh_hz(target: &CaptureTarget) -> u32 {
 }
 
 // ============================================================================
+// LOCAL PRIVACY-PRESERVING ZOOM & INTERNAL RESOLUTION ENHANCEMENT (ROI)
+// ============================================================================
+
+/// Returns normalized source UV rectangle `[u0, v0, u1, v1]` for zoom `>= 1.0`
+/// and normalized pan offset `(pan_x, pan_y)` clamped strictly inside `[0, 1]`.
+pub fn zoom_roi_uv(zoom: f32, pan_x: f32, pan_y: f32) -> (f32, f32, f32, f32) {
+    let z = zoom.clamp(1.0, 4.0);
+    let span = 1.0 / z;
+    let half = span * 0.5;
+    let cx = (0.5 + pan_x).clamp(half, 1.0 - half);
+    let cy = (0.5 + pan_y).clamp(half, 1.0 - half);
+    (cx - half, cy - half, cx + half, cy + half)
+}
+
+#[inline]
+fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+#[inline]
+fn sample_rgb_clamped(src: &[egui::Color32], sw: usize, sh: usize, x: i32, y: i32) -> [f32; 3] {
+    let cx = x.clamp(0, sw.saturating_sub(1) as i32) as usize;
+    let cy = y.clamp(0, sh.saturating_sub(1) as i32) as usize;
+    let p = src[cy * sw + cx];
+    [p.r() as f32, p.g() as f32, p.b() as f32]
+}
+
+/// Purely local, client-side super-crisp zoom enhancer operating strictly on decrypted pixels.
+/// Combines **Catmull-Rom bicubic interpolation** with an **edge-aware adaptive unsharp mask**
+/// (thresholded so flat regions stay clean while text, UI edges, and fine lines sharpen dramatically).
+/// Zero data leaves the device — E2EE and privacy are preserved 100%.
+pub fn enhance_zoom_roi(
+    src: &egui::ColorImage,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    target_w: usize,
+    target_h: usize,
+    enhance: bool,
+) -> egui::ColorImage {
+    let sw = src.size[0].max(1);
+    let sh = src.size[1].max(1);
+    let z = zoom.clamp(1.0, 4.0);
+    let (u0, v0, u1, v1) = zoom_roi_uv(z, pan_x, pan_y);
+
+    // Cap internal enhancement buffer to 1600px wide for silky smooth 60fps interaction
+    let scale_cap = (1600.0 / target_w.max(1) as f32)
+        .min(960.0 / target_h.max(1) as f32)
+        .min(1.0);
+    let ow = ((target_w as f32 * scale_cap).round() as usize).clamp(32, 1600);
+    let oh = ((target_h as f32 * scale_cap).round() as usize).clamp(32, 960);
+
+    let mut upsampled = vec![[0.0f32; 3]; ow * oh];
+    let src_px = &src.pixels;
+
+    for oy in 0..oh {
+        let v = v0 + (v1 - v0) * ((oy as f32 + 0.5) / oh as f32);
+        let sy = v * sh as f32 - 0.5;
+        let iy = sy.floor() as i32;
+        let fy = sy - iy as f32;
+        let wy = catmull_rom_weights(fy);
+
+        let row_out = oy * ow;
+        for ox in 0..ow {
+            let u = u0 + (u1 - u0) * ((ox as f32 + 0.5) / ow as f32);
+            let sx = u * sw as f32 - 0.5;
+            let ix = sx.floor() as i32;
+            let fx = sx - ix as f32;
+            let wx = catmull_rom_weights(fx);
+
+            let mut acc = [0.0f32; 3];
+            for (ky, &kyw) in wy.iter().enumerate() {
+                let py = iy + ky as i32 - 1;
+                let mut row_acc = [0.0f32; 3];
+                for (kx, &kxw) in wx.iter().enumerate() {
+                    let s = sample_rgb_clamped(src_px, sw, sh, ix + kx as i32 - 1, py);
+                    row_acc[0] += s[0] * kxw;
+                    row_acc[1] += s[1] * kxw;
+                    row_acc[2] += s[2] * kxw;
+                }
+                acc[0] += row_acc[0] * kyw;
+                acc[1] += row_acc[1] * kyw;
+                acc[2] += row_acc[2] * kyw;
+            }
+            upsampled[row_out + ox] = [
+                acc[0].clamp(0.0, 255.0),
+                acc[1].clamp(0.0, 255.0),
+                acc[2].clamp(0.0, 255.0),
+            ];
+        }
+    }
+
+    let mut out_pixels = Vec::with_capacity(ow * oh);
+    if !enhance {
+        for p in upsampled {
+            out_pixels.push(egui::Color32::from_rgb(p[0] as u8, p[1] as u8, p[2] as u8));
+        }
+        return egui::ColorImage {
+            size: [ow, oh],
+            pixels: out_pixels,
+        };
+    }
+
+    // Adaptive edge-aware unsharp mask: stronger at higher zoom without amplifying flat noise
+    let amount = (0.35 + (z - 1.0) * 0.28).clamp(0.35, 1.05);
+    let threshold = 4.5_f32;
+
+    for y in 0..oh {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(oh - 1);
+        for x in 0..ow {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(ow - 1);
+            let c = upsampled[y * ow + x];
+            let n = upsampled[ym * ow + x];
+            let s = upsampled[yp * ow + x];
+            let w = upsampled[y * ow + xm];
+            let e = upsampled[y * ow + xp];
+
+            let mut rgb = [0u8; 3];
+            for ch in 0..3 {
+                let blur = (n[ch] + s[ch] + w[ch] + e[ch] + c[ch] * 2.0) * (1.0 / 6.0);
+                let diff = c[ch] - blur;
+                let enhanced = if diff.abs() > threshold {
+                    c[ch] + diff * amount
+                } else {
+                    c[ch]
+                };
+                rgb[ch] = enhanced.clamp(0.0, 255.0) as u8;
+            }
+            out_pixels.push(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+        }
+    }
+
+    egui::ColorImage {
+        size: [ow, oh],
+        pixels: out_pixels,
+    }
+}
+
+/// Caches the last locally enhanced zoom crop so static frames cost zero CPU to re-render.
+#[derive(Default)]
+pub struct ZoomRoiCache {
+    last_key: Option<(u32, i32, i32, i32, usize, usize, bool)>,
+    pub texture: Option<egui::TextureHandle>,
+}
+
+impl ZoomRoiCache {
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_update(
+        &mut self,
+        ctx: &egui::Context,
+        tex_name: &str,
+        frame: &DecodedStreamFrame,
+        zoom: f32,
+        pan_x: f32,
+        pan_y: f32,
+        target_w: usize,
+        target_h: usize,
+        enhance: bool,
+    ) -> &egui::TextureHandle {
+        let q_zoom = (zoom.clamp(1.0, 4.0) * 100.0).round() as i32;
+        let q_px = (pan_x * 500.0).round() as i32;
+        let q_py = (pan_y * 500.0).round() as i32;
+        let q_w = ((target_w / 16).max(8)) * 16;
+        let q_h = ((target_h / 16).max(8)) * 16;
+        let key = (frame.frame_id, q_zoom, q_px, q_py, q_w, q_h, enhance);
+
+        if self.last_key != Some(key) || self.texture.is_none() {
+            let img = enhance_zoom_roi(&frame.image, zoom, pan_x, pan_y, q_w, q_h, enhance);
+            let tex = ctx.load_texture(tex_name, img, egui::TextureOptions::LINEAR);
+            self.texture = Some(tex);
+            self.last_key = Some(key);
+        }
+        self.texture.as_ref().unwrap()
+    }
+
+    pub fn clear(&mut self) {
+        self.last_key = None;
+        self.texture = None;
+    }
+}
+
+// ============================================================================
 // UNIT TESTS
 // ============================================================================
 
@@ -2115,5 +2306,46 @@ mod tests {
         share.active_source_hz.store(60, Ordering::Relaxed);
         share.update_network_metrics(2.0, 0.0);
         assert!(!share.evaluate_120fps_eligibility().eligible);
+    }
+
+    #[test]
+    fn zoom_roi_and_local_enhancement_sharpen_edges_without_panning_oob() {
+        let (u0, v0, u1, v1) = zoom_roi_uv(2.0, 9.0, -9.0);
+        assert!(u0 >= 0.0 && u1 <= 1.0 && v0 >= 0.0 && v1 <= 1.0);
+        assert!((u1 - u0 - 0.5).abs() < 1e-4);
+        assert!((v1 - v0 - 0.5).abs() < 1e-4);
+
+        // Synthetic checkerboard image
+        let w = 64;
+        let h = 64;
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let c = if (x / 8 + y / 8) % 2 == 0 { 220 } else { 30 };
+                pixels.push(egui::Color32::from_rgb(c, c, c));
+            }
+        }
+        let img = egui::ColorImage {
+            size: [w, h],
+            pixels,
+        };
+        let plain = enhance_zoom_roi(&img, 2.5, 0.0, 0.0, 128, 128, false);
+        let sharp = enhance_zoom_roi(&img, 2.5, 0.0, 0.0, 128, 128, true);
+        assert_eq!(plain.size, [128, 128]);
+        assert_eq!(sharp.size, [128, 128]);
+
+        // Enhanced output must increase local edge contrast compared to unsharpened bicubic
+        let edge_diff = |im: &egui::ColorImage| -> u32 {
+            let mut sum = 0u32;
+            for y in 0..im.size[1] {
+                for x in 1..im.size[0] {
+                    let a = im.pixels[y * im.size[0] + x - 1].r() as i32;
+                    let b = im.pixels[y * im.size[0] + x].r() as i32;
+                    sum += (a - b).unsigned_abs();
+                }
+            }
+            sum
+        };
+        assert!(edge_diff(&sharp) >= edge_diff(&plain));
     }
 }

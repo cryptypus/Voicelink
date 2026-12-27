@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 #[cfg(any(windows, target_os = "macos"))]
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 #[cfg(any(windows, target_os = "macos"))]
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +335,7 @@ impl VoiceLinkApp {
                     windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
                 );
             }
+            ctx.request_repaint();
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -926,6 +927,7 @@ impl VoiceLinkApp {
 impl eframe::App for VoiceLinkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.p2p_call.live.screen.set_repaint_ctx(ctx.clone());
+        self.p2p_call.live.camera.set_repaint_ctx(ctx.clone());
 
         if self.quit_requested.load(Ordering::Relaxed) {
             self.p2p_call.mic_test.stop();
@@ -971,7 +973,9 @@ impl eframe::App for VoiceLinkApp {
         }
 
         let video_live = self.p2p_call.live.screen.is_sharing()
-            || self.p2p_call.live.screen.has_active_video_stage();
+            || self.p2p_call.live.screen.has_active_video_stage()
+            || self.p2p_call.live.camera.is_capturing()
+            || self.p2p_call.live.camera.latest_peer_frame().is_some();
 
         if video_live {
             ctx.request_repaint_after(Duration::from_millis(8));
@@ -1110,6 +1114,7 @@ fn setup_system_tray(
     let icon = build_tray_rgba_icon()?;
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("VoiceLink — Encrypted Low-Latency Mic")
         .with_icon(icon)
         .build()
@@ -1120,15 +1125,14 @@ fn setup_system_tray(
             #[cfg(windows)]
             if let Some(hwnd) = win_hwnd {
                 unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                        hwnd as _,
-                        windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                    );
-                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                        hwnd as _,
-                        windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                    );
-                    windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd as _);
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+                    };
+                    ShowWindow(hwnd as _, SW_SHOW);
+                    if IsIconic(hwnd as _) != 0 {
+                        ShowWindow(hwnd as _, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd as _);
                 }
             }
             egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1139,9 +1143,17 @@ fn setup_system_tray(
 
         while !stop_flag.load(Ordering::Relaxed) {
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                // Only restore on LEFT-click release or double-click so right-click menu never loses focus!
                 if matches!(
                     ev,
-                    TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    }
                 ) {
                     restore_window();
                 }

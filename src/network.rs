@@ -237,6 +237,12 @@ impl SessionManager {
         }
 
         self.clear_banner();
+        if password.trim().len() < 10 {
+            self.set_banner(
+                BannerLevel::Warning,
+                "Short passphrase (<10 chars) is vulnerable to offline guessing. Use 12+ characters for strong security.",
+            );
+        }
         self.telemetry.reset_session(cfg.jitter_target_packets);
         self.stop_flag.store(false, Ordering::SeqCst);
         set_state(&self.state, ConnectionState::Starting);
@@ -1187,6 +1193,7 @@ fn run_client_session(
     };
 
     const MAX_PENDING_HANDSHAKES: usize = 256;
+    const MAX_PENDING_PER_IP: usize = 4;
     let mut rate_limiter = AuthRateLimiter::default();
     let mut pending: HashMap<SocketAddr, PendingChallenge> = HashMap::new();
     let mut last_pending_prune = Instant::now();
@@ -1248,10 +1255,19 @@ fn run_client_session(
                     continue;
                 }
 
-                // Bound pending handshake table against spoofed-IP UDP Hello floods
-                if !pending.contains_key(&src) && pending.len() >= MAX_PENDING_HANDSHAKES {
-                    pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(10));
+                // Bound pending handshake table globally and per source IP against UDP Hello floods
+                if !pending.contains_key(&src) {
                     if pending.len() >= MAX_PENDING_HANDSHAKES {
+                        pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(10));
+                        if pending.len() >= MAX_PENDING_HANDSHAKES {
+                            continue;
+                        }
+                    }
+                    let same_ip_count = pending
+                        .keys()
+                        .filter(|addr| addr.ip() == src.ip())
+                        .count();
+                    if same_ip_count >= MAX_PENDING_PER_IP {
                         continue;
                     }
                 }

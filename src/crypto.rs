@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"VLK1";
 pub const AUDIO_HEADER_LEN: usize = 16; // magic(4) + type(1) + codec(1) + ch(1) + flags(1) + seq(8)
 pub const VIDEO_HEADER_LEN: usize = 13; // magic(4) + type(1) + seq(8)
+pub const CAMERA_HEADER_LEN: usize = 13; // magic(4) + type(1) + seq(8)
 pub const AEAD_TAG_LEN: usize = 16;
 
 /// Wire packet type discriminants.
@@ -32,6 +33,7 @@ pub enum PacketType {
     P2pMeta = 0x15,
     Video = 0x16,
     KeyRatchet = 0x17,
+    Camera = 0x18,
 }
 
 impl PacketType {
@@ -49,6 +51,7 @@ impl PacketType {
             0x15 => Some(Self::P2pMeta),
             0x16 => Some(Self::Video),
             0x17 => Some(Self::KeyRatchet),
+            0x18 => Some(Self::Camera),
             _ => None,
         }
     }
@@ -246,6 +249,103 @@ impl SessionKey {
             return Err(CryptoError::EncryptFailed);
         }
 
+        let mut raw = Zeroizing::new([0u8; 32]);
+        raw[0..16].copy_from_slice(&t1);
+        raw[16..32].copy_from_slice(&t2);
+        Self::from_raw(raw)
+    }
+
+    /// Derive a domain-separated 256-bit subkey dedicated exclusively to encrypted camera frames
+    /// so webcam traffic never shares an AEAD key or nonce domain with voice or screen sharing.
+    pub fn derive_camera_subkey(&self, nonce_prefix: &[u8; 4]) -> Result<Self, CryptoError> {
+        let cipher = self.cipher();
+        let mut aad = [0u8; 21 + 4];
+        aad[0..21].copy_from_slice(b"VOICELINK-CAMKEY-1-V1");
+        aad[21..25].copy_from_slice(nonce_prefix);
+
+        let mut n1 = [0u8; 12];
+        n1[0] = 0xC5;
+        n1[1..5].copy_from_slice(nonce_prefix);
+        let t1 = cipher
+            .encrypt(
+                Nonce::from_slice(&n1),
+                Payload {
+                    msg: b"",
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CryptoError::EncryptFailed)?;
+
+        aad[0..21].copy_from_slice(b"VOICELINK-CAMKEY-2-V1");
+        let mut n2 = [0u8; 12];
+        n2[0] = 0xC6;
+        n2[1..5].copy_from_slice(nonce_prefix);
+        let t2 = cipher
+            .encrypt(
+                Nonce::from_slice(&n2),
+                Payload {
+                    msg: b"",
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CryptoError::EncryptFailed)?;
+
+        if t1.len() != 16 || t2.len() != 16 {
+            return Err(CryptoError::EncryptFailed);
+        }
+
+        let mut raw = Zeroizing::new([0u8; 32]);
+        raw[0..16].copy_from_slice(&t1);
+        raw[16..32].copy_from_slice(&t2);
+        Self::from_raw(raw)
+    }
+
+    /// Derive a forward-secret camera subkey bound to the ephemeral X25519 exchange.
+    pub fn derive_pfs_camera_subkey(
+        &self,
+        shared_secret: &[u8; 32],
+        host_eph_pub: &[u8; 32],
+        joiner_eph_pub: &[u8; 32],
+    ) -> Result<Self, CryptoError> {
+        let cipher = self.cipher();
+        let mut aad = [0u8; 21 + 32 + 32 + 32];
+        aad[0..21].copy_from_slice(b"VOICELINK-PFSCAM-1-V1");
+        aad[21..53].copy_from_slice(shared_secret);
+        aad[53..85].copy_from_slice(host_eph_pub);
+        aad[85..117].copy_from_slice(joiner_eph_pub);
+
+        let mut n1 = [0u8; 12];
+        n1[0] = 0xD5;
+        n1[1..12].copy_from_slice(&host_eph_pub[0..11]);
+        let t1 = cipher
+            .encrypt(
+                Nonce::from_slice(&n1),
+                Payload {
+                    msg: b"",
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CryptoError::EncryptFailed)?;
+
+        aad[0..21].copy_from_slice(b"VOICELINK-PFSCAM-2-V1");
+        let mut n2 = [0u8; 12];
+        n2[0] = 0xD6;
+        n2[1..12].copy_from_slice(&joiner_eph_pub[0..11]);
+        let t2 = cipher
+            .encrypt(
+                Nonce::from_slice(&n2),
+                Payload {
+                    msg: b"",
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CryptoError::EncryptFailed)?;
+
+        aad.fill(0);
+
+        if t1.len() != 16 || t2.len() != 16 {
+            return Err(CryptoError::EncryptFailed);
+        }
         let mut raw = Zeroizing::new([0u8; 32]);
         raw[0..16].copy_from_slice(&t1);
         raw[16..32].copy_from_slice(&t2);
@@ -491,6 +591,7 @@ impl SessionCipher {
             PacketType::P2pMeta => 0xB5,
             PacketType::Video => 0xB6,
             PacketType::KeyRatchet => 0xB7,
+            PacketType::Camera => 0xB8,
             _ => return Err(CryptoError::MalformedPacket),
         };
 
@@ -533,6 +634,7 @@ impl SessionCipher {
             PacketType::P2pMeta => 0xB5,
             PacketType::Video => 0xB6,
             PacketType::KeyRatchet => 0xB7,
+            PacketType::Camera => 0xB8,
             _ => return Err(CryptoError::MalformedPacket),
         };
         let seq = u64::from_le_bytes(
@@ -618,6 +720,82 @@ impl SessionCipher {
         let tag = Tag::from_slice(&packet[body_end..]);
 
         let nonce_bytes = self.build_control_nonce(0xB6, seq);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let cipher = self.key.cipher();
+
+        out_buf.clear();
+        out_buf.extend_from_slice(ct_body);
+        if cipher
+            .decrypt_in_place_detached(nonce, aad, out_buf.as_mut_slice(), tag)
+            .is_err()
+        {
+            out_buf.clear();
+            return Err(CryptoError::DecryptFailed);
+        }
+        Ok(seq)
+    }
+
+    /// Peek the 64-bit sequence number of an encrypted camera packet prior to AEAD verification.
+    pub fn peek_camera_seq(packet: &[u8]) -> Result<u64, CryptoError> {
+        if packet.len() < CAMERA_HEADER_LEN + AEAD_TAG_LEN {
+            return Err(CryptoError::MalformedPacket);
+        }
+        if packet[0..4] != PROTOCOL_MAGIC || packet[4] != PacketType::Camera as u8 {
+            return Err(CryptoError::MalformedPacket);
+        }
+        u64::from_le_bytes(
+            packet[5..13]
+                .try_into()
+                .map_err(|_| CryptoError::MalformedPacket)?,
+        )
+        .pipe_ok()
+    }
+
+    /// Zero-allocation in-place camera packet encryption (`VLK1 | 0x18 | seq:u64 | ciphertext | tag`).
+    pub fn encrypt_camera_into(
+        &self,
+        seq: u64,
+        plaintext: &[u8],
+        out_buf: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        if seq == u64::MAX {
+            return Err(CryptoError::NonceExhausted);
+        }
+
+        let mut header = [0u8; CAMERA_HEADER_LEN];
+        header[0..4].copy_from_slice(&PROTOCOL_MAGIC);
+        header[4] = PacketType::Camera as u8;
+        header[5..13].copy_from_slice(&seq.to_le_bytes());
+
+        let nonce_bytes = self.build_control_nonce(0xB8, seq);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let cipher = self.key.cipher();
+
+        out_buf.clear();
+        out_buf.reserve(CAMERA_HEADER_LEN + plaintext.len() + AEAD_TAG_LEN);
+        out_buf.extend_from_slice(&header);
+        out_buf.extend_from_slice(plaintext);
+
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, &header, &mut out_buf[CAMERA_HEADER_LEN..])
+            .map_err(|_| CryptoError::EncryptFailed)?;
+        out_buf.extend_from_slice(tag.as_slice());
+        Ok(())
+    }
+
+    /// Zero-allocation in-place camera packet authentication & decryption into `out_buf`.
+    pub fn decrypt_camera_into(
+        &self,
+        packet: &[u8],
+        out_buf: &mut Vec<u8>,
+    ) -> Result<u64, CryptoError> {
+        let seq = Self::peek_camera_seq(packet)?;
+        let aad = &packet[0..CAMERA_HEADER_LEN];
+        let body_end = packet.len() - AEAD_TAG_LEN;
+        let ct_body = &packet[CAMERA_HEADER_LEN..body_end];
+        let tag = Tag::from_slice(&packet[body_end..]);
+
+        let nonce_bytes = self.build_control_nonce(0xB8, seq);
         let nonce = Nonce::from_slice(&nonce_bytes);
         let cipher = self.key.cipher();
 
@@ -1664,5 +1842,38 @@ mod tests {
         win.commit(1500);
         assert_eq!(win.check(400), ReplayCheck::TooOld);
         assert_eq!(win.check(600), ReplayCheck::Accept);
+    }
+
+    #[test]
+    fn camera_subkey_domain_separation_and_pfs_roundtrip() {
+        let salt = handshake::random_bytes_16();
+        let prefix = handshake::random_nonce_prefix();
+        let stream_key = SessionKey::derive("SharpCameraE2EE!", &salt).unwrap();
+        let vid_key = stream_key.derive_video_subkey(&prefix).unwrap();
+        let cam_key = stream_key.derive_camera_subkey(&prefix).unwrap();
+        assert_ne!(cam_key.fingerprint(), stream_key.fingerprint());
+        assert_ne!(cam_key.fingerprint(), vid_key.fingerprint());
+
+        let (ea, pa) = x25519::EphemeralSecret::generate();
+        let (eb, pb) = x25519::EphemeralSecret::generate();
+        let sa = ea.diffie_hellman(&pb).unwrap();
+        let sb = eb.diffie_hellman(&pa).unwrap();
+        let pfs_cam_a = stream_key.derive_pfs_camera_subkey(&sa, &pa, &pb).unwrap();
+        let pfs_cam_b = stream_key.derive_pfs_camera_subkey(&sb, &pa, &pb).unwrap();
+        assert_eq!(pfs_cam_a.fingerprint(), pfs_cam_b.fingerprint());
+        assert_ne!(pfs_cam_a.fingerprint(), cam_key.fingerprint());
+
+        let tx = SessionCipher::new(pfs_cam_a, prefix);
+        let rx = SessionCipher::new(pfs_cam_b, prefix);
+        let mut wire = Vec::new();
+        let mut plain = Vec::new();
+        let payload = vec![0x7Du8; 1100];
+        tx.encrypt_camera_into(12, &payload, &mut wire).unwrap();
+        assert_eq!(SessionCipher::peek_camera_seq(&wire).unwrap(), 12);
+        assert_eq!(rx.decrypt_camera_into(&wire, &mut plain).unwrap(), 12);
+        assert_eq!(plain, payload);
+
+        // Cross-domain rejection: camera packet must fail video decryption
+        assert!(rx.decrypt_video_into(&wire, &mut plain).is_err());
     }
 }

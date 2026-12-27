@@ -213,6 +213,54 @@ impl ScreenFpsPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CameraResPreset {
+    Res720p,
+    #[default]
+    Res1080p,
+}
+
+impl CameraResPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Res720p => "720p HD",
+            Self::Res1080p => "1080p Full HD",
+        }
+    }
+
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Res720p => (1280, 720),
+            Self::Res1080p => (1920, 1080),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CameraBgMode {
+    #[default]
+    None,
+    Blur,
+    StudioOled,
+    StudioBlue,
+    StudioWarm,
+    StudioLight,
+    CustomImage,
+}
+
+impl CameraBgMode {
+    pub fn is_custom_bg(self) -> bool {
+        matches!(
+            self,
+            Self::StudioOled
+                | Self::StudioBlue
+                | Self::StudioWarm
+                | Self::StudioLight
+                | Self::CustomImage
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyBinding {
     /// Platform key code (Windows VK code: e.g. 0x56 = 'V', 0x05 = Mouse4, 0x06 = Mouse5).
@@ -264,6 +312,15 @@ pub struct P2pCallConfig {
     pub screen_fps: ScreenFpsPreset,
     pub screen_show_cursor: bool,
     pub screen_preview_self: bool,
+    pub screen_zoom_enhance: bool,
+    pub camera_device_index: usize,
+    pub camera_resolution: CameraResPreset,
+    pub camera_fps: u32,
+    pub camera_sharpness: f32,
+    pub camera_mirror_self: bool,
+    pub camera_bg_mode: CameraBgMode,
+    pub camera_bg_blur_strength: f32,
+    pub camera_bg_image_path: Option<String>,
 }
 
 impl Default for P2pCallConfig {
@@ -300,6 +357,15 @@ impl Default for P2pCallConfig {
             screen_fps: ScreenFpsPreset::Fps60,
             screen_show_cursor: true,
             screen_preview_self: true,
+            screen_zoom_enhance: true,
+            camera_device_index: 0,
+            camera_resolution: CameraResPreset::Res1080p,
+            camera_fps: 30,
+            camera_sharpness: 0.38,
+            camera_mirror_self: true,
+            camera_bg_mode: CameraBgMode::None,
+            camera_bg_blur_strength: 0.65,
+            camera_bg_image_path: None,
         }
     }
 }
@@ -375,7 +441,7 @@ impl Default for AppConfig {
             mode: AppMode::Host,
             ui_mode: UiMode::Simple,
             theme: ThemeMode::OledBlack,
-            minimize_to_tray: true,
+            minimize_to_tray: false,
 
             target_host: "192.168.1.100".to_string(),
             port: 48000,
