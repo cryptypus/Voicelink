@@ -7,7 +7,7 @@ use crate::crypto::{
 use crate::dsp::SharedDspState;
 use ringbuf::traits::{Consumer, Observer, Producer};
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::collections::{HashMap, VecDeque};
 use std::net::{
     IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket,
@@ -363,6 +363,22 @@ pub(crate) fn adapt_target_for_socket(addr: SocketAddr, socket_is_v6: bool) -> O
                 .ip()
                 .to_ipv4_mapped()
                 .map(|v4| SocketAddr::V4(SocketAddrV4::new(v4, v6.port()))),
+        }
+    }
+}
+
+/// Expand OS UDP socket buffers for P2P calls carrying high-bitrate encrypted 1440p 60/120fps video
+/// alongside real-time voice so bursty video frames never drop inside the kernel UDP queue.
+pub(crate) fn tune_udp_socket_for_high_throughput(udp: &UdpSocket) {
+    let sock = SockRef::from(udp);
+    for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
         }
     }
 }
