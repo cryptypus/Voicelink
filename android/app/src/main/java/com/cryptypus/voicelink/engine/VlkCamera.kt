@@ -73,6 +73,7 @@ class VlkCamera(
     private var highestCompleted = 0
     private var rxFileIdx = 0
     private var lastEmitMs = 0L
+    var onLocalFrame: ((Bitmap) -> Unit)? = null
     private var rxFramesInWin = 0
     private var rxBytesInWin = 0L
     private var rxWinStartMs = System.currentTimeMillis()
@@ -306,6 +307,24 @@ class VlkCamera(
                             )
                         }
                     } finally {
+                        val cb = onLocalFrame
+                        if (cb != null && isBroadcasting.get() && !rotated.isRecycled) {
+                            val maxSide = 480
+                            val rw = rotated.width
+                            val rh = rotated.height
+                            val preview = if (maxOf(rw, rh) > maxSide) {
+                                val s = maxSide.toFloat() / maxOf(rw, rh).toFloat()
+                                Bitmap.createScaledBitmap(
+                                    rotated,
+                                    (rw * s).toInt().coerceAtLeast(2),
+                                    (rh * s).toInt().coerceAtLeast(2),
+                                    true
+                                )
+                            } else {
+                                rotated.copy(Bitmap.Config.ARGB_8888, false)
+                            }
+                            cb.invoke(preview)
+                        }
                         rotated.recycle()
                     }
                 } catch (_: Exception) {

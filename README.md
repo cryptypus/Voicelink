@@ -12,7 +12,7 @@
 **Low-latency, end-to-end encrypted virtual microphone relay and P2P voice calls in Rust.**  
 
 
-[![Release](https://img.shields.io/badge/Release-v2.1.0-10B981?style=for-the-badge)](https://github.com/cryptypus/Voicelink/releases/tag/v2.1.0)
+[![Release](https://img.shields.io/badge/Release-v1.3.0-10B981?style=for-the-badge)](https://github.com/cryptypus/Voicelink/releases/tag/v1.3.0)
 [![CI](https://img.shields.io/badge/CI-Windows%20%7C%20macOS%20%7C%20Linux-3B82F6?style=for-the-badge)](.github/workflows/ci.yml)
 [![Encryption](https://img.shields.io/badge/E2EE-Argon2id%20%2B%20ChaCha20-10B981?style=for-the-badge)](#security)
 [![License: MIT](https://img.shields.io/badge/License-MIT-9CA3AF?style=for-the-badge)](LICENSE)
@@ -44,15 +44,15 @@ irm https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install
 curl -fsSL https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install.sh | bash
 ```
 
-### Prebuilt Packages (`v2.1.0`)
+### Prebuilt Packages (`v1.3.0`)
 
-| Platform | Downloads ([GitHub Releases](https://github.com/cryptypus/Voicelink/releases/tag/v2.1.0)) |
+| Platform | Downloads ([GitHub Releases](https://github.com/cryptypus/Voicelink/releases/tag/v1.3.0)) |
 | --- | --- |
-| **Windows (x64)** | `VoiceLink-Setup-2.1.0-x64.exe` • `voicelink-windows-x64-portable.zip` • `voicelink.exe` |
+| **Windows (x64)** | `VoiceLink-Setup-1.3.0-x64.exe` • `voicelink-windows-x64-portable.zip` • `voicelink.exe` |
 | **macOS (Apple Silicon)** | `voicelink-macos-arm64-portable.zip` • `voicelink-macos-arm64.tar.gz` |
 | **macOS (Intel)** | `voicelink-macos-x64-portable.zip` • `voicelink-macos-x64.tar.gz` |
 | **Linux (x64)** | `voicelink-linux-x64-portable.zip` • `voicelink-linux-x64.tar.gz` |
-| **Android (APK)** | `voicelink-android-v2.1.0.apk` (pure Kotlin, ~6 MB, Android 7.0+) |
+| **Android (APK)** | `voicelink-android-v1.3.0.apk` (pure Kotlin, liquid-glass UI, Android 7.0+) |
 
 <details>
 <summary><strong>Build from source</strong></summary>
