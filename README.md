@@ -11,7 +11,7 @@
 
 **Encrypted voice calls and a virtual microphone over the network, built in Rust.**
 
-[![Release](https://img.shields.io/badge/Release-v2.1.0-10B981?style=for-the-badge)](https://github.com/cryptypus/Voicelink/releases/tag/v2.1.0)
+[![Release](https://img.shields.io/badge/Release-v2.1.0-10B981?style=for-the-badge)](https://github.com/cryptypus/Voicelink/releases/latest)
 [![CI](https://img.shields.io/badge/CI-Windows%20%7C%20macOS%20%7C%20Linux-3B82F6?style=for-the-badge)](.github/workflows/ci.yml)
 [![Encryption](https://img.shields.io/badge/E2EE-Argon2id%20%2B%20ChaCha20-10B981?style=for-the-badge)](#security)
 [![License: MIT](https://img.shields.io/badge/License-MIT-9CA3AF?style=for-the-badge)](LICENSE)
@@ -34,7 +34,7 @@ irm https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install
 curl -fsSL https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install.sh | bash
 ```
 
-Or download from [Releases](https://github.com/cryptypus/Voicelink/releases/tag/v2.1.0):
+Or download from [Releases](https://github.com/cryptypus/Voicelink/releases/latest):
 
 | Platform | File |
 | --- | --- |
@@ -42,7 +42,7 @@ Or download from [Releases](https://github.com/cryptypus/Voicelink/releases/tag/
 | **macOS (Apple Silicon)** | `voicelink-macos-arm64-portable.zip` • `voicelink-macos-arm64.tar.gz` |
 | **macOS (Intel)** | `voicelink-macos-x64-portable.zip` • `voicelink-macos-x64.tar.gz` |
 | **Linux (x64)** | `voicelink-linux-x64-portable.zip` • `voicelink-linux-x64.tar.gz` |
-| **Android** | `voicelink-android-v2.1.0.apk` (Android 7.0+) |
+| **Android** | `voicelink-android-v1.2.1.apk` (Android 7.0+) |
 
 <details>
 <summary><strong>Build from source</strong></summary>
