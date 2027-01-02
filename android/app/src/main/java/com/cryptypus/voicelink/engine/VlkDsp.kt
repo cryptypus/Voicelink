@@ -103,6 +103,18 @@ object VlkDsp {
             return out
         }
 
+        /** Zero-allocation scope copy for 120 Hz canvas drawing. */
+        fun copyScopeInto(dst: FloatArray): Int {
+            val n = min(SCOPE_LEN, dst.size)
+            val head = scopeHead.get()
+            val start = head + (SCOPE_LEN - n)
+            for (i in 0 until n) {
+                val idx = ((start + i) % SCOPE_LEN + SCOPE_LEN) % SCOPE_LEN
+                dst[i] = scopeBins[idx]
+            }
+            return n
+        }
+
         fun resetMeters() {
             inRms = 0f; inPeak = 0f; inClip = false
             txRms = 0f; txPeak = 0f; txClip = false

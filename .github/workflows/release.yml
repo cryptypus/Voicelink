@@ -143,7 +143,7 @@ jobs:
             ./gradlew assembleRelease -PallowDebugSigning=true --no-daemon
             echo "SIGNED_MODE=debug" >> "$GITHUB_ENV"
           fi
-          TAG="${GITHUB_REF_NAME:-v2.1.0}"
+          TAG="${GITHUB_REF_NAME:-v1.3.0}"
           cp app/build/outputs/apk/release/app-release.apk "../voicelink-android-${TAG}.apk"
 
       - name: Upload Android APK artifact

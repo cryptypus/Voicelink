@@ -34,11 +34,14 @@ irm https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install
 curl -fsSL https://raw.githubusercontent.com/cryptypus/Voicelink/main/installer/install.sh | bash
 ```
 
+### Prebuilt Packages (`v1.3.0`)
+
+| Platform | Downloads ([GitHub Releases](https://github.com/cryptypus/Voicelink/releases/tag/v1.3.0)) |
 Or download from [Releases](https://github.com/cryptypus/Voicelink/releases/latest):
 
 | Platform | File |
 | --- | --- |
-| **Windows (x64)** | `VoiceLink-Setup-2.1.0-x64.exe` • `voicelink-windows-x64-portable.zip` • `voicelink.exe` |
+| **Windows (x64)** | `VoiceLink-Setup-1.3.0-x64.exe` • `voicelink-windows-x64-portable.zip` • `voicelink.exe` |
 | **macOS (Apple Silicon)** | `voicelink-macos-arm64-portable.zip` • `voicelink-macos-arm64.tar.gz` |
 | **macOS (Intel)** | `voicelink-macos-x64-portable.zip` • `voicelink-macos-x64.tar.gz` |
 | **Linux (x64)** | `voicelink-linux-x64-portable.zip` • `voicelink-linux-x64.tar.gz` |

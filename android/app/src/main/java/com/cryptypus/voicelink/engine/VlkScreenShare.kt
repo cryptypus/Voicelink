@@ -83,6 +83,10 @@ class VlkScreenShare(
         }
     }
 
+    private val decoder = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val pendingRx = AtomicReference<(() -> Unit)?>(null)
+    private val rxGeneration = AtomicInteger(0)
+
     private val slots = Array(3) { FrameSlot() }
     private var highestCompleted = 0
     private var rxFileIdx = 0
@@ -107,6 +111,8 @@ class VlkScreenShare(
     private var txFrameCounter = AtomicInteger(0)
 
     fun resetRx() {
+        rxGeneration.incrementAndGet()
+        pendingRx.set(null)
         synchronized(slots) {
             slots.forEach { it.clear() }
             highestCompleted = 0
@@ -234,11 +240,12 @@ class VlkScreenShare(
         }
 
         // Direct in-memory JPEG -> Bitmap decode (ZERO disk writes, ZERO Fresco cache, smooth up to 60 FPS!).
-        if (now - lastEmitMs < 16L) return
-        lastEmitMs = now
+        val gen = rxGeneration.get()
+        val job: () -> Unit = job@{
         try {
             val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
-            val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) ?: return
+            val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) ?: return@job
+            if (gen != rxGeneration.get()) return@job
             if (!peerSharing.getAndSet(true)) {
                 onScreenState(mapOf("peerSharing" to true, "selfSharing" to isSharing.get()))
             }
@@ -254,6 +261,9 @@ class VlkScreenShare(
                 )
             )
         } catch (_: Exception) {}
+        }
+        // Only schedule when idle; a busy decoder picks up the newest frame next.
+        if (pendingRx.getAndSet(job) == null) decoder.execute { pendingRx.getAndSet(null)?.invoke() }
     }
 
     /** Start capturing Android's screen via MediaProjection after user consent. */

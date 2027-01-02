@@ -140,7 +140,7 @@ object VlkAudioEngine {
         for (source in sources) {
             try {
                 val rec = AudioRecord(source, sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT, desiredBuf)
-                if (rec.state == AudioRecord.STATE_INITIALIZED) return rec
+                if (rec.state == AudioRecord.STATE_INITIALIZED) return rec.also { VlkRouting.attach(it, isInput = true) }
                 rec.release()
             } catch (_: SecurityException) {
                 return null
@@ -186,7 +186,7 @@ object VlkAudioEngine {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             }
-            builder.build()
+            builder.build().also { VlkRouting.attach(it, isInput = false) }
         } catch (_: Exception) {
             null
         }

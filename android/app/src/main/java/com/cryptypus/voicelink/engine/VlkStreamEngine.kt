@@ -126,6 +126,8 @@ class VlkStreamEngine(
         return true
     }
 
+    fun currentState(): String = stateStr
+
     fun stop() {
         stopFlag.set(true)
         try { worker?.join(1200) } catch (_: InterruptedException) {}
@@ -317,9 +319,7 @@ class VlkStreamEngine(
                         return
                     }
 
-                    val monitorTrack = if (dspState.monitorEnabled.get()) {
-                        VlkAudioEngine.createPlayer(sampleRate, channels, frameSamples, voiceComm = false)?.apply { play() }
-                    } else null
+                    var monitorTrack: android.media.AudioTrack? = null
 
                     fingerprintStr = cipher.fingerprint
                     peerStr = formatPeer(target)
@@ -410,9 +410,12 @@ class VlkStreamEngine(
                                 VlkAudioEngine.shortsToFloats(shortBuf, read, floatBuf)
                                 if (read == samplesPerPacket) {
                                     dsp.processInPlace(floatBuf, dspState)
-                                    if (monitorTrack != null && dspState.monitorEnabled.get()) {
+                                    if (dspState.monitorEnabled.get()) {
+                                        if (monitorTrack == null) {
+                                            monitorTrack = VlkAudioEngine.createPlayer(sampleRate, channels, frameSamples, voiceComm = false)?.apply { play() }
+                                        }
                                         VlkAudioEngine.floatsToShorts(floatBuf, read, monShorts, 0.7f)
-                                        try { monitorTrack.write(monShorts, 0, read) } catch (_: Exception) {}
+                                        try { monitorTrack?.write(monShorts, 0, read) } catch (_: Exception) {}
                                     }
                                     val byteLen = VlkAudioEngine.floatsToPcm16LeBytes(floatBuf, read, pcmBytes)
                                     val mutedFlag = if (dspState.isEffectivelyMuted()) 1 else 0
